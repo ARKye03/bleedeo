@@ -51,7 +51,7 @@ priv fn notice_of(json: str) -> Notice {
     let e = std.json.decode<Event>(json) ?? Event {}
     match e.event {
         "fatal" => .Stop { text: e.error }
-        "end-file" if e.reason == "error" => .Stop { text: "cannot play ${e.path}: ${e.file_error}" }
+        "end-file" if e.reason == "error" => .Stop { text: "cannot play ${std.text.escape_term_hazards(e.path)}: ${e.file_error}" }
         "command-failed" => .Warn { text: "mpv: ${e.error}" }
         "property-change" if e.name == "hwdec-current" && e.data == "no" => .Warn { text: "no hardware decoding for this video, so it plays in software" }
         _ => .Nothing
@@ -190,6 +190,9 @@ test "playback messages are mpv commands" {
 test "events the user should know about become messages" {
     assert notice_of("{\"event\":\"end-file\",\"reason\":\"error\",\"file_error\":\"loading failed\",\"path\":\"a \\\"b\\\".mkv\"}")
         == .Stop { text: "cannot play a \"b\".mkv: loading failed" }
+    // A playlist can name files that would send commands to the terminal.
+    assert notice_of("{\"event\":\"end-file\",\"reason\":\"error\",\"file_error\":\"why\",\"path\":\"a\\u001b]0;b\\u0007\"}") is .Stop { text }
+        && !text.contains("\u{1b}") && !text.contains("\u{7}")
     assert notice_of("{\"event\":\"end-file\",\"reason\":\"stop\"}") == .Nothing
     assert notice_of("{\"event\":\"fatal\",\"error\":\"why\"}") == .Stop { text: "why" }
     assert notice_of("{\"event\":\"command-failed\",\"error\":\"why\"}") == .Warn { text: "mpv: why" }
