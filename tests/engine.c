@@ -301,6 +301,91 @@ static void playback_goes_on_while_nothing_is_presented(void) {
     close_all(host, e);
 }
 
+static BleedeoStats stats(uint64_t e) {
+    BleedeoStats s;
+    bleedeo_engine_stats(e, &s);
+    return s;
+}
+
+static void a_jump_ends_with_the_first_new_picture(void) {
+    uint64_t host = open_host(), e = open_engine(host);
+    present_app_scene(host);
+    CHECK(set(e, "pause", "yes") == 0);
+    load(e, clip);
+    wait_for(host, e, "\"playback-restart\"");
+    run_ui(host, 300);
+
+    bleedeo_engine_time_jump(e);
+    uint64_t before = published(host);
+    CHECK(set(e, "video-zoom", "0.1") == 0);
+    wait_published(host, before + 1);
+    run_ui(host, 100);
+    CHECK(stats(e).jump_ns == 0);
+
+    int64_t sent = bleedeo_engine_time_jump(e);
+    CHECK(command(e, "[\"seek\", 1, \"absolute+exact\"]") == 0);
+    run_ui(host, 500);
+    BleedeoStats jumped = stats(e);
+    CHECK(jumped.jump_ns > sent && jumped.jump_ns < jumped.now_ns);
+    CHECK(set(e, "video-zoom", "0") == 0);
+    run_ui(host, 300);
+    CHECK(stats(e).jump_ns == jumped.jump_ns);
+
+    CHECK(set(e, "loop-file", "inf") == 0 && set(e, "pause", "no") == 0);
+    CHECK(command(e, "[\"seek\", 0, \"absolute+keyframes\"]") == 0);
+    run_ui(host, 300);
+    bleedeo_engine_time_jump(e);
+    before = published(host);
+    run_ui(host, 300);
+    CHECK(published(host) > before + 4);
+    CHECK(stats(e).jump_ns == 0);
+    sent = bleedeo_engine_time_jump(e);
+    CHECK(command(e, "[\"seek\", 0, \"absolute+keyframes\"]") == 0);
+    run_ui(host, 300);
+    CHECK(stats(e).jump_ns > sent);
+    close_all(host, e);
+}
+
+static void a_jump_that_is_not_presented_has_no_end(void) {
+    uint64_t host = open_host(), e = open_engine(host);
+    load(e, clip);
+    wait_published(host, 5);
+    bleedeo_engine_time_jump(e);
+    CHECK(command(e, "[\"seek\", 0, \"absolute+keyframes\"]") == 0);
+    uint64_t before = published(host);
+    usleep(500 * 1000);
+    CHECK(published(host) > before);
+    CHECK(stats(e).jump_ns == 0);
+    present_app_scene(host);
+    run_ui(host, 100);
+    CHECK(stats(e).jump_ns > 0);
+    close_all(host, e);
+}
+
+static void playback_is_counted(void) {
+    uint64_t host = open_host(), e = open_engine(host);
+    present_app_scene(host);
+    BleedeoStats first = stats(e);
+    CHECK(first.w == 0 && first.h == 0 && first.fps == 0 && first.drops == 0);
+    CHECK(set(e, "loop-file", "inf") == 0);
+    load(e, clip);
+    wait_published(host, 20);
+    BleedeoStats s = stats(e);
+    CHECK(s.w == W && s.h == H && s.fps == 30);
+    CHECK(s.presented >= 15 && s.app_scenes == 1);
+    CHECK(s.cpu_ns > first.cpu_ns && s.now_ns > first.now_ns);
+    // A stalled window leaves mpv's pictures without a taker.
+    usleep(1000 * 1000);
+    BleedeoStats late = stats(e);
+    CHECK(late.replaced + late.drops > s.replaced + s.drops);
+    CHECK(s.unshown_ns < 300 * 1000000ll && late.unshown_ns > 800 * 1000000ll);
+    run_ui(host, 200);
+    stats(e);
+    run_ui(host, 200);
+    CHECK(stats(e).unshown_ns < 100 * 1000000ll);
+    close_all(host, e);
+}
+
 static int settled(char const *path, int most) {
     int count = entries(path);
     for (int i = 0; i < 100 && count > most; i++, count = entries(path)) usleep(10 * 1000);
@@ -538,6 +623,9 @@ int main(int argc, char **argv) {
     resize_while_paused_redraws();
     nothing_is_drawn_while_paused();
     playback_goes_on_while_nothing_is_presented();
+    a_jump_ends_with_the_first_new_picture();
+    a_jump_that_is_not_presented_has_no_end();
+    playback_is_counted();
     close_during_playback();
     missing_file();
     a_path_that_is_not_utf8_still_gives_valid_events();

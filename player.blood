@@ -8,7 +8,28 @@ pub extern service Engine {
     fn next_event(e: u64, mut buf: [u8]) -> i32 = "bleedeo_engine_next_event"
     fn event_fd(e: u64) -> i32 = "bleedeo_engine_event_fd"
     fn resize(e: u64) = "bleedeo_engine_resize"
+    fn stats(e: u64, mut out: Stats) = "bleedeo_engine_stats"
+    fn time_jump(e: u64) -> i64 = "bleedeo_engine_time_jump"
     fn close(e: u64) = "bleedeo_engine_close"
+}
+
+/// `BleedeoStats` in `engine/engine.h`, which tells what each field counts.
+@repr(C) @derive(Eq, Show)
+pub struct Stats {
+    pub now_ns: i64 = 0
+    pub cpu_ns: i64 = 0
+    pub drops: i64 = 0
+    pub decoder_drops: i64 = 0
+    pub presented: i64 = 0
+    pub replaced: i64 = 0
+    pub app_scenes: i64 = 0
+    pub jump_ns: i64 = 0
+    pub unshown_ns: i64 = 0
+    pub fps: f64 = 0.0
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub screen_w: u32 = 0
+    pub screen_h: u32 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -82,6 +103,13 @@ pub service Player.Window {
     fn event_fd() -> i32
     /// Matches the picture to the window's size. Cheap when that has not changed.
     fn resize()
+}
+
+/// Only for measuring, because `stats` waits for the player.
+pub service Player.Meter {
+    fn stats() -> Stats
+    /// Times the next seek, which ends at `Stats.jump_ns`, and answers the time now.
+    fn time_jump() -> i64
 }
 
 /// A call to `Player` as a value.
@@ -233,7 +261,7 @@ priv fn send(engine: u64, call: Call) needs { Engine } fails { Error } {
 }
 
 /// Plays in video slot `slot` of the open window `window`, and stops before that window can close.
-pub layer Player.Live(window: u64, slot: u32): Player, Player.Window needs { Engine } fails { Error } {
+pub layer Player.Live(window: u64, slot: u32): Player, Player.Window, Player.Meter needs { Engine } fails { Error } {
     let engine: u64 = open_engine(window, slot)?
     defer close_engine(engine)
     fn load(path: str) fails { Error } { send(engine, .Load { path: path.clone() })? }
@@ -248,4 +276,10 @@ pub layer Player.Live(window: u64, slot: u32): Player, Player.Window needs { Eng
     fn poll(mut state: State) -> bool fails { Error } { poll_engine(engine, mut state)? }
     fn event_fd() -> i32 { Engine.event_fd(engine) }
     fn resize() { Engine.resize(engine) }
+    fn stats() -> Stats {
+        let s = Stats {}
+        Engine.stats(engine, mut s)
+        s
+    }
+    fn time_jump() -> i64 { Engine.time_jump(engine) }
 }

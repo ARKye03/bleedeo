@@ -1,0 +1,369 @@
+namespace bleedeo
+
+priv const JUMP: i64 = 600000
+priv const JUMPS: u64 = 20
+priv const SHORTEST_FILE: i64 = 660000
+
+/// What to measure.
+@derive(Eq, Show)
+priv struct How { path: str, full: bool = false, fullscreen: bool = false }
+
+/// What was measured of one player. `scripts/measure.lua` writes the same for mpv.
+@derive(Eq, Show, std.Json)
+priv struct Numbers {
+    player: str = ""
+    decoder: str = ""
+    fps: f64 = 0.0
+    width: u64 = 0
+    height: u64 = 0
+    /// Asked for and granted.
+    fullscreen: bool = false
+    play_s: f64 = 0.0
+    shown: Option<u64> = .None
+    /// By the player because they were late.
+    drops: u64 = 0
+    decoder_drops: u64 = 0
+    /// Drawn, but a newer one came before the window showed them.
+    replaced: u64 = 0
+    /// The longest time without a new picture in the window while one was waiting.
+    unshown_s: Option<f64> = .None
+    jumps_ms: Vec<f64> = []
+    /// How many of those jumps had no new picture in time.
+    jumps_lost: u64 = 0
+    /// CPU use in percent of one core.
+    playing_cpu: f64 = 0.0
+    paused_cpu: f64 = 0.0
+    redraws: Option<u64> = .None
+    memory_mib: u64 = 0
+    /// The most that everything else used while playing, jumping or paused.
+    others_cpu: f64 = 0.0
+}
+
+@derive(Eq, Show)
+priv struct Target { name: str, met: bool }
+
+/// The `p`th percentile by nearest rank.
+priv fn percentile(values: Vec<f64>, p: u64) -> Option<f64> {
+    if values.is_empty() { return .None }
+    let sorted = values.clone()
+    sorted.sort_by({ (a: f64, b: f64) -> Ordering => if a < b { .Less } else if b < a { .Greater } else { .Equal } })
+    .Some(sorted[std.num.max((sorted.len() * p + 99) / 100, 1) - 1])
+}
+
+priv fn dropped(n: Numbers) -> u64 { n.drops + n.decoder_drops + n.replaced }
+
+/// Whether `n` meets each target. Plain mpv, which dropped `mpv_drops`, sets the limit above 30 pictures a second.
+priv fn verdict(n: Numbers, mpv_drops: u64) -> Vec<Target> {
+    let drops = if n.fps > 30.0 {
+        Target { name: "no more dropped pictures than mpv", met: dropped(n) <= mpv_drops }
+    } else {
+        Target { name: "no dropped pictures", met: dropped(n) == 0 }
+    }
+    [
+        move drops,
+        Target { name: "95% of long jumps within 100 ms", met: (percentile(n.jumps_ms, 95) ?? std.f64.INFINITY) <= 100.0 },
+        Target { name: "at most 0.1% CPU while paused", met: n.paused_cpu <= 0.1 },
+        Target { name: "no redraws while paused", met: n.redraws == .Some(0) },
+    ]
+}
+
+priv fn whole_text(x: f64) -> str { std.text.fmt_f64_fixed(x, 0) }
+
+/// Why the numbers say little about the targets, if they do.
+priv fn problems(ours: Numbers, mpv: Numbers) -> Vec<str> {
+    let found: Vec<str> = []
+    if ours.shown is .Some(shown) {
+        let due = ours.fps * ours.play_s
+        if shown.to_f64() < (due - (ours.drops + ours.decoder_drops).to_f64()) / 2.0 {
+            found.push("the window was not shown: only $shown of about ${whole_text(due)} pictures got there")
+        }
+    }
+    let unshown = ours.unshown_s ?? 0.0
+    if unshown > 0.5 { found.push("the window showed nothing new for ${std.text.fmt_f64_fixed(unshown, 1)} s, as if it was hidden") }
+    for n in [ours.clone(), mpv.clone()] {
+        if n.others_cpu > 50.0 {
+            found.push("other programs used ${whole_text(n.others_cpu)}% of a core while ${n.player} was measured")
+        }
+    }
+    if ours.width != mpv.width || ours.height != mpv.height { found.push("the players drew different sizes") }
+    found
+}
+
+priv fn row(mut out: str, name: str, ours: str, mpv: str) {
+    std.text.push_pad_end(mut out, name, 25, std.text.Char(' '))
+    std.text.push_pad_end(mut out, ours, 12, std.text.Char(' '))
+    out.push("$mpv\n")
+}
+
+priv fn count_text(n: Option<u64>) -> str { if n is .Some(x) { "$x" } else { "-" } }
+
+priv fn ms_text(values: Vec<f64>, p: u64) -> str {
+    if percentile(values, p) is .Some(x) { "${std.text.fmt_f64_fixed(x, 1)} ms" } else { "-" }
+}
+
+priv fn cpu_text(x: f64) -> str { "${std.text.fmt_f64_fixed(x, 2)}%" }
+
+/// `known` are problems that the numbers do not show.
+priv fn report_of(ours: Numbers, mpv: Numbers, known: Vec<str>) -> str {
+    let s = ""
+    row(mut s, "", ours.player, mpv.player)
+    row(mut s, "drawn size", "${ours.width}x${ours.height}", "${mpv.width}x${mpv.height}")
+    row(mut s, "fullscreen", if ours.fullscreen { "granted" } else { "not asked" }, if mpv.fullscreen { "granted" } else { "not asked" })
+    row(mut s, "hardware decoder", ours.decoder, mpv.decoder)
+    row(mut s, "pictures a second", std.text.fmt_f64_fixed(ours.fps, 2), std.text.fmt_f64_fixed(mpv.fps, 2))
+    row(mut s, "played for", "${whole_text(ours.play_s)} s", "${whole_text(mpv.play_s)} s")
+    row(mut s, "pictures shown", count_text(ours.shown), count_text(mpv.shown))
+    row(mut s, "dropped pictures", "${dropped(ours)}", "${dropped(mpv)}")
+    row(mut s, "  late", "${ours.drops}", "${mpv.drops}")
+    row(mut s, "  by the decoder", "${ours.decoder_drops}", "${mpv.decoder_drops}")
+    row(mut s, "  drawn, never shown", "${ours.replaced}", "-")
+    row(mut s, "long jumps", "${ours.jumps_ms.len()}", "${mpv.jumps_ms.len()}")
+    row(mut s, "  median", ms_text(ours.jumps_ms, 50), ms_text(mpv.jumps_ms, 50))
+    row(mut s, "  95% within", ms_text(ours.jumps_ms, 95), ms_text(mpv.jumps_ms, 95))
+    row(mut s, "  slowest", ms_text(ours.jumps_ms, 100), ms_text(mpv.jumps_ms, 100))
+    row(mut s, "  not shown within 1 s", "${ours.jumps_lost}", "${mpv.jumps_lost}")
+    row(mut s, "CPU while playing", cpu_text(ours.playing_cpu), cpu_text(mpv.playing_cpu))
+    row(mut s, "CPU while paused", cpu_text(ours.paused_cpu), cpu_text(mpv.paused_cpu))
+    row(mut s, "redraws while paused", count_text(ours.redraws), count_text(mpv.redraws))
+    row(mut s, "peak memory, not the GPU", "${ours.memory_mib} MiB", "${mpv.memory_mib} MiB")
+    row(mut s, "CPU of other programs", cpu_text(ours.others_cpu), cpu_text(mpv.others_cpu))
+    s.push("\nBleedeo's jumps end when it presents the first new picture, mpv's when playback restarts, which is later.\n\n")
+    let reasons = known.clone()
+    reasons.append_move(problems(ours, mpv))
+    if reasons.is_empty() {
+        for t in verdict(ours, dropped(mpv)) { s.push("${if t.met { "pass" } else { "FAIL" }}  ${t.name}\n") }
+    } else {
+        s.push("NOT VALID, so not judged against the targets:\n")
+        for reason in reasons { s.push("  $reason\n") }
+    }
+    s
+}
+
+/// Clock ticks, 100 a second, that all cores together were busy, from `/proc/stat`.
+priv fn busy_ticks(stat: str) -> i64 {
+    let total: i64 = 0
+    let column: u64 = 0
+    for word in stat.lines().get_cloned(0).unwrap_or("").split(" ") {
+        if word.is_empty() || word == "cpu" { continue }
+        // Idle and waiting for a disk; from the ninth on, the time was already counted.
+        if column != 3 && column != 4 && column < 8 { total += std.num.parse_i64(word) ?? 0 }
+        column += 1
+    }
+    total
+}
+
+/// The most memory this process has used, from `/proc/self/status`.
+priv fn peak_mib(status: str) -> u64 {
+    for line in status.lines() {
+        if line.starts_with("VmHWM:") { return (std.num.parse_u64(line.replace("VmHWM:", "").replace("kB", "").trim()) ?? 0) / 1024 }
+    }
+    0
+}
+
+/// The options after `--measure`, or none if this is not a valid use of it.
+priv fn measuring(args: Vec<str>) -> Option<How> {
+    if args.len() < 2 || args[0] != "--measure" { return .None }
+    let how = How { path: args[args.len() - 1].clone() }
+    for i in 1..args.len() - 1 {
+        match args[i] {
+            "--full" => how.full = true
+            "--fullscreen" => how.fullscreen = true
+            _ => return .None
+        }
+    }
+    .Some(move how)
+}
+
+@derive(Copy, Eq, Show)
+priv enum Stage { Warm, Play, Jump { n: u64 }, Settle, Rest, Done }
+
+priv fn next_stage(s: Stage) -> Stage {
+    match s {
+        .Warm => .Play
+        .Play => .Jump { n: 1 }
+        .Jump { n } => if n < JUMPS { .Jump { n: n + 1 } } else { .Settle }
+        .Settle => .Rest
+        .Rest | .Done => .Done
+    }
+}
+
+priv fn length_of(s: Stage, how: How) -> std.time.Duration {
+    match s {
+        .Warm | .Settle => std.time.seconds(2)
+        .Play => std.time.seconds(if how.full { 600 } else { 15 })
+        .Jump { .. } => std.time.seconds(1)
+        .Rest => std.time.seconds(10)
+        .Done => std.time.seconds(0)
+    }
+}
+
+/// Where to jump from `pos_ms`: forward from the beginning, else back.
+priv fn jump_ms(pos_ms: i64) -> i64 { if pos_ms < JUMP / 2 { JUMP } else { -JUMP } }
+
+/// `shown_ns` is 0 if no new picture was shown.
+priv fn add_jump(mut n: Numbers, sent_ns: i64, shown_ns: i64) {
+    if shown_ns == 0 { n.jumps_lost += 1 }
+    n.jumps_ms.push(if shown_ns == 0 { 1000.0 } else { (shown_ns - sent_ns).to_f64() / 1e6 })
+}
+
+priv struct Sample { stats: player.Stats = player.Stats {}, busy_ns: i64 = 0 }
+
+priv fn read_kernel(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+priv fn sample() -> Sample needs { player.Player.Meter, std.sys.Fs } {
+    Sample { stats: player.Player.Meter.stats(), busy_ns: busy_ticks(read_kernel("/proc/stat")) * 10000000 }
+}
+
+priv fn share(part_ns: i64, a: Sample, b: Sample) -> f64 {
+    100.0 * part_ns.to_f64() / std.num.max(b.stats.now_ns - a.stats.now_ns, 1).to_f64()
+}
+
+/// Notes what others used between `a` and `b`, and answers what this process did.
+priv fn add_cpu(mut n: Numbers, a: Sample, b: Sample) -> f64 {
+    let own_ns = b.stats.cpu_ns - a.stats.cpu_ns
+    n.others_cpu = std.f64.max(n.others_cpu, share(b.busy_ns - a.busy_ns - own_ns, a, b))
+    share(own_ns, a, b)
+}
+
+/// Why this cannot be measured, once the file plays.
+priv fn obstacle(how: How, state: player.State, s: player.Stats) -> Option<str> {
+    if state.dur_ms < SHORTEST_FILE { return .Some("measuring needs a video of at least 11 minutes") }
+    if how.fullscreen && (s.w != s.screen_w || s.h != s.screen_h) {
+        return .Some("fullscreen not granted: the window is ${s.w}x${s.h} on a ${s.screen_w}x${s.screen_h} screen")
+    }
+    .None
+}
+
+/// Answers nothing if it was cut short, after saying why.
+priv fn measure(mut r: ui.app.Runner<ui.app.Main, Msg>, how: How) -> Option<Numbers>
+    needs { ui.WindowHost, player.Player, player.Player.Window, player.Player.Meter, std.sys.Fs, std.sys.Stdio }
+    fails { player.Error }
+{
+    let state = player.State {}
+    let n = Numbers { player: "bleedeo", fullscreen: how.fullscreen }
+    player.Player.set_muted(true)?
+    player.Player.load(how.path)?
+    let stage = Stage.Warm
+    let mark = sample()
+    let sent_ns: i64 = 0
+    // None until the window has gone quiet: drawing for the last message is not part of the rest.
+    let due: Option<i64> = .Some(mark.stats.now_ns + length_of(stage, how).ns)
+    let grow = how.fullscreen
+    let heard = false
+    let time_is_up = false
+    while r.next(
+        mut state,
+        { _s, mut sh =>
+            window(mut sh, how.path)
+            sh.fd(player.Player.Window.event_fd(), .Wake)
+            if due is .Some(at) { sh.at("stage", at.to_u64(), .Next) }
+        },
+        { _id, _s, mut v => draw(mut v) },
+        { mut _s, move msg, mut cmds =>
+            heard = true
+            if msg == .Next { time_is_up = true }
+            if msg == .Quit { cmds.quit() }
+            if grow {
+                grow = false
+                cmds.fullscreen()
+            }
+        },
+    ) {
+        player.Player.Window.resize()
+        if refresh(mut state) { return .None }
+        if due is .None && !heard {
+            mark = sample()
+            due = .Some(mark.stats.now_ns + length_of(stage, how).ns)
+        }
+        heard = false
+        if !time_is_up { continue }
+        time_is_up = false
+
+        let now = sample()
+        if !(stage is .Warm) { n.unshown_s = .Some(std.f64.max(n.unshown_s ?? 0.0, now.stats.unshown_ns.to_f64() / 1e9)) }
+        match stage {
+            .Warm => {
+                if obstacle(how, state, now.stats) is .Some(why) {
+                    std.sys.Stdio.eprintln("bleedeo: $why")
+                    return .None
+                }
+            }
+            .Play => {
+                n.playing_cpu = add_cpu(mut n, mark, now)
+                n.play_s = (now.stats.now_ns - mark.stats.now_ns).to_f64() / 1e9
+                n.fps = now.stats.fps
+                n.width = now.stats.w.to_u64()
+                n.height = now.stats.h.to_u64()
+                n.decoder = state.hwdec.clone()
+                n.shown = .Some((now.stats.presented - mark.stats.presented).to_u64())
+                n.drops = (now.stats.drops - mark.stats.drops).to_u64()
+                n.decoder_drops = (now.stats.decoder_drops - mark.stats.decoder_drops).to_u64()
+                n.replaced = (now.stats.replaced - mark.stats.replaced).to_u64()
+            }
+            .Jump { .. } => add_jump(mut n, sent_ns, now.stats.jump_ns)
+            .Settle => {}
+            .Rest => {
+                n.paused_cpu = add_cpu(mut n, mark, now)
+                let redraws = now.stats.presented - mark.stats.presented + now.stats.app_scenes - mark.stats.app_scenes
+                n.redraws = .Some(redraws.to_u64())
+                n.memory_mib = peak_mib(read_kernel("/proc/self/status"))
+                return .Some(move n)
+            }
+            .Done => {}
+        }
+        let done = stage
+        stage = next_stage(stage)
+        match stage {
+            .Jump { .. } => {
+                sent_ns = player.Player.Meter.time_jump()
+                player.Player.seek_by(jump_ms(state.pos_ms), .Keyframe)?
+            }
+            .Settle => {
+                let _ = add_cpu(mut n, mark, now)
+                player.Player.set_paused(true)?
+            }
+            _ => {}
+        }
+        due = if stage is .Rest { .None } else { .Some(now.stats.now_ns + length_of(stage, how).ns) }
+        if done is .Warm | .Play { mark = move now }
+    }
+    std.sys.Stdio.eprintln("bleedeo: stopped before everything was measured")
+    .None
+}
+
+/// Prints the numbers as JSON, and answers whether there are any.
+priv fn run_measure(how: How) -> bool needs { ui.WindowHost, player.Engine, std.sys.Fs, std.sys.Stdio } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    if !open_window(mut r, how.path) { return false }
+    let numbers = try {
+        provide { player.Player.Live(r.window_handle(ui.app.MAIN), SLOT) } { measure(mut r, how)? }
+    } catch {
+        e => {
+            let _ = report(e)
+            .None
+        }
+    }
+    let .Some(n) = numbers else { return false }
+    (try std.sys.Stdio.write_out("${std.json.encode(n)}\n")).is_ok()
+}
+
+/// Prints the report on two files of numbers, ours and mpv's, and answers whether it could.
+/// `known` are reasons not to trust them.
+priv fn print_report(ours: str, mpv: str, known: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let a = std.json.decode<Numbers>(std.sys.Fs.read_text(ours)?)?
+        let b = std.json.decode<Numbers>(std.sys.Fs.read_text(mpv)?)?
+        std.sys.Stdio.write_out(report_of(a, b, known))?
+        true
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("bleedeo: cannot read or write $path")
+            false
+        }
+        std.Malformed { .. } | std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("bleedeo: $ours and $mpv are not both numbers from a measurement")
+            false
+        }
+    }
+}

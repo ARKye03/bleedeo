@@ -1,0 +1,145 @@
+namespace bleedeo
+
+test "percentile takes the nearest rank" {
+    assert percentile([i.to_f64() for i in 1..=100], 95) == .Some(95.0)
+    assert percentile([7.5], 95) == .Some(7.5)
+    assert percentile([3.0, 1.0, 2.0], 50) == .Some(2.0)
+    assert percentile([], 95) == .None
+}
+
+priv fn good() -> Numbers {
+    Numbers {
+        player: "bleedeo",
+        decoder: "vaapi",
+        fps: 24.0,
+        width: 1590,
+        height: 990,
+        play_s: 15.0,
+        shown: .Some(360),
+        jumps_ms: [if i < 18 { 60.0 } else { 99.0 } for i in 0..20],
+        paused_cpu: 0.05,
+        redraws: .Some(0),
+    }
+}
+
+priv fn missed(n: Numbers, mpv_drops: u64) -> Vec<str> {
+    [t.name.clone() for t in verdict(n, mpv_drops) if !t.met]
+}
+
+test "verdict passes good numbers" {
+    assert missed(good(), 0) == []
+}
+
+test "verdict names the target missed" {
+    assert missed(Numbers { drops: 1, ..good() }, 9) == ["no dropped pictures"]
+    assert missed(Numbers { decoder_drops: 1, ..good() }, 9) == ["no dropped pictures"]
+    assert missed(Numbers { replaced: 1, ..good() }, 9) == ["no dropped pictures"]
+    assert missed(Numbers { jumps_ms: [101.0], ..good() }, 0) == ["95% of long jumps within 100 ms"]
+    assert missed(Numbers { jumps_ms: [], ..good() }, 0) == ["95% of long jumps within 100 ms"]
+    assert missed(Numbers { paused_cpu: 0.2, ..good() }, 0) == ["at most 0.1% CPU while paused"]
+    assert missed(Numbers { redraws: .Some(1), ..good() }, 0) == ["no redraws while paused"]
+}
+
+test "above 30 pictures a second, mpv sets the limit" {
+    let fast = Numbers { fps: 60.0, drops: 3, ..good() }
+    assert missed(fast, 3) == []
+    assert missed(fast, 2) == ["no more dropped pictures than mpv"]
+}
+
+test "a disturbed run is not valid" {
+    let mpv = Numbers { player: "mpv", shown: .None, redraws: .None, ..good() }
+    assert problems(good(), mpv) == []
+    assert problems(Numbers { others_cpu: 50.0, ..good() }, mpv) == []
+    assert problems(good(), Numbers { others_cpu: 51.0, ..mpv.clone() }) == ["other programs used 51% of a core while mpv was measured"]
+    assert problems(Numbers { shown: .Some(100), ..good() }, mpv) == ["the window was not shown: only 100 of about 360 pictures got there"]
+    assert problems(good(), Numbers { width: 1280, height: 720, ..mpv.clone() }) == ["the players drew different sizes"]
+}
+
+test "a window that was hidden for a while is noticed" {
+    let mpv = Numbers { player: "mpv", shown: .None, ..good() }
+    assert problems(Numbers { unshown_s: .Some(0.4), ..good() }, mpv) == []
+    assert problems(Numbers { unshown_s: .Some(3.04), ..good() }, mpv) == ["the window showed nothing new for 3.0 s, as if it was hidden"]
+}
+
+test "pictures that were dropped do not mean a hidden window" {
+    let mpv = Numbers { player: "mpv", shown: .None, ..good() }
+    assert problems(Numbers { shown: .Some(100), drops: 260, ..good() }, mpv) == []
+    assert problems(Numbers { shown: .Some(0), replaced: 360, ..good() }, mpv).len() == 1
+}
+
+test "the report has both players' numbers and a verdict per target" {
+    let mpv = Numbers { player: "mpv", drops: 4, shown: .None, redraws: .None, ..good() }
+    let text = report_of(Numbers { drops: 1, ..good() }, mpv, [])
+    let lines = text.lines()
+    assert lines.contains("drawn size               1590x990    1590x990")
+    assert lines.contains("fullscreen               not asked   not asked")
+    assert lines.contains("dropped pictures         1           4")
+    assert lines.contains("redraws while paused     0           -")
+    assert lines.contains("FAIL  no dropped pictures")
+    assert lines.contains("pass  95% of long jumps within 100 ms")
+}
+
+test "a run that is not valid is not judged" {
+    let mpv = Numbers { player: "mpv", shown: .None, ..good() }
+    let text = report_of(good(), Numbers { others_cpu: 80.0, ..mpv.clone() }, ["the screen was locked"])
+    assert text.contains("NOT VALID") && text.contains("the screen was locked") && text.contains("80% of a core")
+    assert !text.contains("pass") && !text.contains("FAIL")
+}
+
+test "numbers survive the trip through a file" {
+    let mpv = "{\"player\":\"mpv\",\"decoder\":\"vaapi\",\"fps\":24,\"width\":1590,\"height\":990,\"play_s\":15.002,\"drops\":2,\"jumps_ms\":[61.5,70],\"memory_mib\":300}"
+    let n = std.json.decode<Numbers>(mpv)?
+    assert n.drops == 2 && n.fps == 24.0 && n.jumps_ms == [61.5, 70.0] && n.shown == .None
+    assert std.json.decode<Numbers>(std.json.encode(good()))? == good()
+}
+
+test "the kernel's counters are read" {
+    assert busy_ticks("cpu  10 1 5 900 40 2 3 4 0 0\ncpu0 1 1 1 1 1 1 1 1 0 0\n") == 25
+    assert busy_ticks("") == 0
+    assert peak_mib("Name:\tbleedeo\nVmPeak:\t  999999 kB\nVmHWM:\t  204800 kB\nVmRSS:\t 1 kB\n") == 200
+    assert peak_mib("") == 0
+}
+
+test "measuring options" {
+    assert measuring(["--measure", "a.mkv"]) == .Some(How { path: "a.mkv" })
+    assert measuring(["--measure", "--full", "--fullscreen", "a.mkv"]) == .Some(How { path: "a.mkv", full: true, fullscreen: true })
+    assert measuring(["--measure"]) == .None
+    assert measuring(["--measure", "--fast", "a.mkv"]) == .None
+    assert measuring(["a.mkv"]) == .None
+}
+
+test "a run plays, jumps back and forth, and then rests" {
+    let how = How { path: "a.mkv" }
+    let stage = Stage.Warm
+    let jumps: u64 = 0
+    let seen: Vec<Stage> = []
+    while !(stage is .Done) {
+        if stage is .Jump { .. } { jumps += 1 } else { seen.push(stage) }
+        stage = next_stage(stage)
+    }
+    assert jumps == 20 && seen == [.Warm, .Play, .Settle, .Rest]
+    assert length_of(.Play, how) == std.time.seconds(15)
+    assert length_of(.Play, How { full: true, ..how.clone() }) == std.time.seconds(600)
+}
+
+test "jumps alternate and stay inside the file" {
+    assert jump_ms(17000) == 600000 && jump_ms(617000) == -600000
+    assert jump_ms(599900) == -600000
+}
+
+test "a jump without a new picture takes as long as it was given" {
+    let n = Numbers {}
+    add_jump(mut n, 1000000, 41000000)
+    add_jump(mut n, 1000000, 0)
+    assert n.jumps_ms == [40.0, 1000.0] && n.jumps_lost == 1
+}
+
+test "a window that did not reach the screen's size is not measured as fullscreen" {
+    let state = player.State { dur_ms: 720000 }
+    let how = How { path: "a.mkv", fullscreen: true }
+    assert obstacle(how, state, player.Stats { w: 1600, h: 1000, screen_w: 1600, screen_h: 1000 }) == .None
+    assert obstacle(how, state, player.Stats { w: 788, h: 946, screen_w: 1600, screen_h: 1000 })
+        == .Some("fullscreen not granted: the window is 788x946 on a 1600x1000 screen")
+    assert obstacle(How { path: "a.mkv" }, state, player.Stats { w: 788, h: 946, screen_w: 1600, screen_h: 1000 }) == .None
+    assert obstacle(how, player.State { dur_ms: 60000 }, player.Stats {}) == .Some("measuring needs a video of at least 11 minutes")
+}

@@ -5,6 +5,7 @@
 #include <GL/gl.h>
 #include <GL/glext.h>
 #include <errno.h>
+#include <math.h>
 #include <mpv/client.h>
 #include <mpv/render_gl.h>
 #include <pthread.h>
@@ -42,6 +43,10 @@ typedef struct {
     uint8_t uuid[16];
 } Target;
 
+// How far the timed jump has come. An old picture can still be on its way when mpv says it seeks, so
+// the new one has to be announced after that.
+typedef enum { NOT_JUMPING, JUMP_ASKED, JUMP_SOUGHT, JUMP_ANNOUNCED, JUMP_DRAWN } Jump;
+
 typedef struct {
     uint64_t host;
     uint32_t slot;
@@ -56,11 +61,20 @@ typedef struct {
     bool updated; // mpv may have a new picture
     Target next;  // not yet picked up by the render thread
     Message error; // why the render thread ended
+    uint32_t drawn_w, drawn_h;
+    Jump jump;
+    uint64_t jump_frame;  // how many frames were published up to the new picture, and when
+    int64_t jump_drawn_ns;
+    int64_t jump_ns;
+    uint64_t presented_before;
+    int64_t unshown_since; // 0 while the window shows the newest frame
+    int64_t longest_unshown_ns;
 
     // UI thread only.
     uint32_t w, h;
     bool error_reported;
     char *event; // did not fit in the caller's buffer
+    mpv_handle *seeks; // hears of nothing else; NULL until a jump is timed
 } Engine;
 
 #define GL_FUNCTIONS(X) \
@@ -93,6 +107,7 @@ typedef struct {
     mpv_render_context *mpv;
     uint64_t gen;
     uint32_t w, h;
+    bool jumped; // the picture being drawn is the timed jump's first
     GLuint memory[UI_VIDEO_BUFFERS], texture[UI_VIDEO_BUFFERS], framebuffer[UI_VIDEO_BUFFERS];
 #define X(type, name) type name;
     GL_FUNCTIONS(X)
@@ -178,6 +193,7 @@ static void on_update(void *data) {
     Engine *e = data;
     pthread_mutex_lock(&e->mu);
     e->updated = true;
+    if (e->jump == JUMP_SOUGHT) e->jump = JUMP_ANNOUNCED;
     pthread_cond_signal(&e->changed);
     pthread_mutex_unlock(&e->mu);
 }
@@ -236,6 +252,15 @@ static void close_renderer(Renderer *r) {
 static bool draw(Engine *e, Renderer *r, Message *error) {
     int32_t index = blood_linux_video_acquire(e->host, e->slot, r->gen);
     if (index < 0) return false;
+    pthread_mutex_lock(&e->mu);
+    bool announced = e->jump == JUMP_ANNOUNCED;
+    pthread_mutex_unlock(&e->mu);
+    if (announced) {
+        mpv_render_frame_info info = {0};
+        mpv_render_context_get_info(r->mpv, (mpv_render_param){MPV_RENDER_PARAM_NEXT_FRAME_INFO, &info});
+        uint64_t old = MPV_RENDER_FRAME_INFO_REDRAW | MPV_RENDER_FRAME_INFO_REPEAT;
+        r->jumped |= (info.flags & MPV_RENDER_FRAME_INFO_PRESENT) && !(info.flags & old);
+    }
     mpv_opengl_fbo target = {
         .fbo = (int)r->framebuffer[index], .w = (int)r->w, .h = (int)r->h, .internal_format = GL_RGBA8};
     mpv_render_param params[] = {
@@ -248,14 +273,49 @@ static bool draw(Engine *e, Renderer *r, Message *error) {
     r->DeleteSync(fence);
     if (done == GL_WAIT_FAILED) return fail(error, "OpenGL stopped drawing, perhaps because the GPU was reset");
     if (done != GL_ALREADY_SIGNALED && done != GL_CONDITION_SATISFIED) return false;
-    return blood_linux_video_publish(e->host, e->slot, r->gen, index);
+    int64_t drawn_ns = now_ns();
+    if (!blood_linux_video_publish(e->host, e->slot, r->gen, index)) return false;
+    UiVideoStats s = {0};
+    blood_linux_video_stats(e->host, e->slot, &s);
+    pthread_mutex_lock(&e->mu);
+    e->drawn_w = r->w;
+    e->drawn_h = r->h;
+    if (r->jumped && e->jump == JUMP_ANNOUNCED) {
+        e->jump = JUMP_DRAWN;
+        e->jump_frame = s.published;
+        e->jump_drawn_ns = drawn_ns;
+    }
+    pthread_mutex_unlock(&e->mu);
+    r->jumped = false;
+    return true;
 }
 
-static bool all_shown(Engine const *e, uint64_t *presented) {
+static bool note_shown(Engine *e, UiVideoStats const *s) {
+    bool all = s->presented + s->replaced >= s->published;
+    int64_t now = now_ns();
+    pthread_mutex_lock(&e->mu);
+    if (e->unshown_since) {
+        int64_t unshown = now - e->unshown_since;
+        if (unshown > e->longest_unshown_ns) e->longest_unshown_ns = unshown;
+    }
+    if (all) e->unshown_since = 0;
+    else if (!e->unshown_since || s->presented != e->presented_before) e->unshown_since = now;
+    e->presented_before = s->presented;
+    // A newer frame may have replaced the new picture and still wait for its own present.
+    bool shown = s->presented + s->replaced >= e->jump_frame && (int64_t)s->last_present_ns >= e->jump_drawn_ns;
+    if (e->jump == JUMP_DRAWN && shown) {
+        e->jump = NOT_JUMPING;
+        e->jump_ns = (int64_t)s->last_present_ns;
+    }
+    pthread_mutex_unlock(&e->mu);
+    return all;
+}
+
+static bool all_shown(Engine *e, uint64_t *presented) {
     UiVideoStats s = {0};
     blood_linux_video_stats(e->host, e->slot, &s);
     *presented = s.presented;
-    return s.presented + s.replaced >= s.published;
+    return note_shown(e, &s);
 }
 
 static void draw_frames(Engine *e, Renderer *r, Message *error) {
@@ -396,6 +456,7 @@ void bleedeo_engine_close(uint64_t handle) {
         pthread_mutex_unlock(&e->mu);
         pthread_join(e->thread, NULL);
     }
+    if (e->seeks) mpv_destroy(e->seeks);
     if (e->mpv) mpv_terminate_destroy(e->mpv);
     close_fds(&e->next);
     blood_linux_video_close(e->host, e->slot);
@@ -695,4 +756,57 @@ int32_t bleedeo_engine_next_event(uint64_t handle, uint8_t *buf, size_t cap) {
     free(e->event);
     e->event = NULL;
     return (int32_t)len;
+}
+
+static void on_seek(void *data) {
+    Engine *e = data;
+    pthread_mutex_lock(&e->mu);
+    if (e->jump == JUMP_ASKED) e->jump = JUMP_SOUGHT;
+    pthread_mutex_unlock(&e->mu);
+}
+
+int64_t bleedeo_engine_time_jump(uint64_t handle) {
+    Engine *e = (Engine *)handle;
+    if (!e->seeks && (e->seeks = mpv_create_client(e->mpv, "seeks"))) {
+        for (int id = MPV_EVENT_NONE + 1; id < 64; id++) mpv_request_event(e->seeks, id, id == MPV_EVENT_SEEK);
+        mpv_set_wakeup_callback(e->seeks, on_seek, e);
+    }
+    // Only an emptied queue calls on_seek again.
+    while (e->seeks && mpv_wait_event(e->seeks, 0)->event_id != MPV_EVENT_NONE) {}
+    pthread_mutex_lock(&e->mu);
+    e->jump = JUMP_ASKED;
+    e->jump_ns = 0;
+    pthread_mutex_unlock(&e->mu);
+    return now_ns();
+}
+
+void bleedeo_engine_stats(uint64_t handle, BleedeoStats *out) {
+    Engine *e = (Engine *)handle;
+    BleedeoStats s = {0};
+    mpv_get_property(e->mpv, "frame-drop-count", MPV_FORMAT_INT64, &s.drops);
+    mpv_get_property(e->mpv, "decoder-frame-drop-count", MPV_FORMAT_INT64, &s.decoder_drops);
+    mpv_get_property(e->mpv, "container-fps", MPV_FORMAT_DOUBLE, &s.fps);
+    UiVideoStats video = {0};
+    blood_linux_video_stats(e->host, e->slot, &video);
+    s.presented = (int64_t)video.presented;
+    s.replaced = (int64_t)video.replaced;
+    s.app_scenes = (int64_t)video.app_scenes;
+    note_shown(e, &video);
+    UiDisplayMetrics screen = {0};
+    if (blood_linux_window_display(e->host, &screen, 1)) {
+        s.screen_w = (uint32_t)lroundf(screen.frame[2] * screen.scale);
+        s.screen_h = (uint32_t)lroundf(screen.frame[3] * screen.scale);
+    }
+    pthread_mutex_lock(&e->mu);
+    s.w = e->drawn_w;
+    s.h = e->drawn_h;
+    s.jump_ns = e->jump_ns;
+    s.unshown_ns = e->longest_unshown_ns;
+    e->longest_unshown_ns = 0;
+    pthread_mutex_unlock(&e->mu);
+    struct timespec used;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &used);
+    s.cpu_ns = used.tv_sec * 1000 * MS + used.tv_nsec;
+    s.now_ns = now_ns();
+    *out = s;
 }

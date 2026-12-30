@@ -24,5 +24,23 @@ int32_t bleedeo_engine_next_event(uint64_t e, uint8_t *buf, size_t cap);
 int32_t bleedeo_engine_event_fd(uint64_t e);
 // Matches the picture to the window's size. Does nothing if that has not changed.
 void bleedeo_engine_resize(uint64_t e);
+
+// For measuring. Counted since the engine opened, unless noted.
+typedef struct {
+    int64_t now_ns;
+    int64_t cpu_ns;               // used by this process
+    int64_t drops, decoder_drops; // counted by mpv for the open file
+    int64_t presented, replaced, app_scenes; // as in UiVideoStats
+    int64_t jump_ns; // when the timed jump's first new picture was presented; 0 until then
+    int64_t unshown_ns; // the longest time without a present while a frame waited, since the last call
+    double fps;      // of the open file; 0 if there is none
+    uint32_t w, h;   // of the last picture drawn
+    uint32_t screen_w, screen_h; // 0 if not known
+} BleedeoStats;
+// Waits for mpv.
+void bleedeo_engine_stats(uint64_t e, BleedeoStats *out);
+// Times the next seek, and answers the time now. Pictures from before that seek, and redraws of them, do
+// not end it.
+int64_t bleedeo_engine_time_jump(uint64_t e);
 // Stops playback and frees everything. Call it before closing the window.
 void bleedeo_engine_close(uint64_t e);
