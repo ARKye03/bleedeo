@@ -408,6 +408,34 @@ static void an_old_layout_is_not_redrawn_at_a_new_size(void) {
     blood_linux_close(host);
 }
 
+static void count_hook(void *calls, void *device, void *encoder, void *target, uint32_t w, uint32_t h) {
+    (void)device, (void)encoder, (void)target, (void)w, (void)h;
+    ++*(int *)calls;
+}
+
+static void a_hooked_scene_is_not_redrawn(void) {
+    uint64_t host = open_host();
+    Writer writer = open_writer(host, W, H);
+    int calls = 0;
+    CHECK(blood_linux_post_next(host, count_hook, &calls) == 1);
+    publish(host, &writer, RED);
+    present_app_scene(host);
+    CHECK(calls == 1);
+    publish(host, &writer, GREEN);
+    poll_ui(host, 0);
+    CHECK(stats(host).presented == 1);
+    present_app_scene(host);
+    CHECK(stats(host).presented == 2);
+    CHECK(blood_linux_post_next(host, count_hook, &calls) == 1);
+    publish(host, &writer, BLUE);
+    poll_ui(host, 0);
+    CHECK(calls == 1 && stats(host).presented == 2);
+    present_app_scene(host);
+    CHECK(calls == 2 && stats(host).presented == 3);
+    free_writer(&writer);
+    blood_linux_close(host);
+}
+
 static void nothing_is_drawn_while_idle(void) {
     uint64_t host = open_host();
     Writer writer = open_writer(host, W, H);
@@ -504,6 +532,25 @@ static void a_hidden_window_never_blocks(void) {
     stop_compositor(compositor);
 }
 
+static void an_old_scene_is_not_redrawn_after_hiding(void) {
+    Compositor *compositor = start_compositor();
+    uint64_t host = open_window();
+    Writer writer = open_writer(host, W, H);
+    publish(host, &writer, RED);
+    present_app_scene(host);
+    poll_ui(host, 100);
+    CHECK(blood_linux_set_visible(host, 0) == 1);
+    publish(host, &writer, GREEN);
+    CHECK(blood_linux_set_visible(host, 1) == 1);
+    poll_ui(host, 50);
+    CHECK(stats(host).presented == 1);
+    present_app_scene(host);
+    CHECK(stats(host).presented == 2);
+    free_writer(&writer);
+    blood_linux_close(host);
+    stop_compositor(compositor);
+}
+
 int main(void) {
     // Mesa's cache writer thread opens files at any moment, which would break the fd counts.
     setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
@@ -521,9 +568,11 @@ int main(void) {
     waiting_ui_shows_new_frames_without_the_app();
     an_app_wake_still_ends_the_wait();
     an_old_layout_is_not_redrawn_at_a_new_size();
+    a_hooked_scene_is_not_redrawn();
     nothing_is_drawn_while_idle();
     old_generations_are_freed();
     a_window_shows_at_most_one_frame_per_refresh();
     a_hidden_window_never_blocks();
+    an_old_scene_is_not_redrawn_after_hiding();
     return failures != 0;
 }
