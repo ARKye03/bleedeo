@@ -4,17 +4,16 @@
 #include <GL/gl.h>
 #include <GL/glext.h>
 #include <stdlib.h>
-#include <time.h>
 #include <unistd.h>
-
-#include "mock_compositor.h"
-#include "native.h"
-#include "ui_linux.h"
 
 #define SLOT 1u
 #define BUFFERS 4
 #define W 64u
 #define H 48u
+
+#include "headless_host.h"
+#include "mock_compositor.h"
+#include "native.h"
 
 typedef struct {
     uint8_t r, g, b;
@@ -103,27 +102,6 @@ static int32_t publish(uint64_t host, Writer const *writer, Rgb colour) {
     return index;
 }
 
-static uint64_t open_host(void) {
-    uint64_t host = blood_linux_open_kind(W, H, (uint8_t const *)"test", 4, UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
-    if (!host) {
-        fprintf(stderr, "no headless host\n");
-        exit(1);
-    }
-    return host;
-}
-
-static void present_app_scene(uint64_t host) {
-    uint32_t w = 0, h = 0;
-    CHECK(blood_linux_video_size(host, &w, &h) == 1);
-    ImageInst image = {
-        .rect = {0, 0, (float)w, (float)h},
-        .uv = {0, 0, 1, 1},
-        .tint = {1, 1, 1, 1},
-        .image = UI_IMAGE_EXTERNAL | SLOT,
-    };
-    CHECK(blood_linux_present(host, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &image, 1, NULL, 0, 2, 0) > 0);
-}
-
 static Rgb shown(uint64_t host) {
     static uint8_t pixels[256 * 256 * 4];
     uint64_t size = blood_linux_read_pixels(host, NULL, 0);
@@ -141,12 +119,6 @@ static UiVideoStats stats(uint64_t host) {
     UiVideoStats out = {0};
     CHECK(blood_linux_video_stats(host, SLOT, &out) == 1);
     return out;
-}
-
-static uint64_t now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
 }
 
 static uint64_t poll_ui(uint64_t host, uint64_t wait_ms) {

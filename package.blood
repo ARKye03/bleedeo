@@ -6,4 +6,13 @@ Package {
         Dep { name: "ui", allow_ffi: true },
         Dep { name: "ui.app", allow_ffi: true },
     ]
+    ffi: .Some { value: Ffi {
+        symbols: ["bleedeo_engine_*"]
+        linux: Link {
+            c_sources: ["engine/engine.c"]
+            include_dirs: ["engine"]
+            c_flags: ["-std=gnu23"]
+            libs: ["mpv", "EGL", "wayland-client"]
+        }
+    } }
 }

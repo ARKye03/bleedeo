@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 static int failures;
 
@@ -15,17 +16,27 @@ static int failures;
         } \
     } while (0)
 
-static int open_fds(void) {
+static inline uint64_t now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+}
+
+static inline int entries(char const *path) {
     int count = 0;
-    DIR *dir = opendir("/proc/self/fd");
+    DIR *dir = opendir(path);
     if (!dir) return -1;
     while (readdir(dir)) count++;
     closedir(dir);
     return count;
 }
 
+static inline int open_fds(void) {
+    return entries("/proc/self/fd");
+}
+
 // GPU memory held through this process's DRM file descriptors, or 0 if the driver does not report it.
-static uint64_t gpu_kib(void) {
+static inline uint64_t gpu_kib(void) {
     uint64_t total = 0;
     DIR *dir = opendir("/proc/self/fdinfo");
     if (!dir) return 0;
