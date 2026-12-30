@@ -9,11 +9,12 @@
 #include <mpv/render_gl.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/eventfd.h>
+#include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
@@ -25,6 +26,8 @@
 #define RETRY_NS (1 * MS)
 #define PRESENT_LIMIT_NS (50 * MS)
 #define GPU_LIMIT_NS (1000 * MS)
+// The position changes with every frame, but each wakeup makes the window redraw all but the video.
+#define WAKE_INTERVAL_NS (100 * MS)
 
 typedef struct {
     char text[256];
@@ -44,7 +47,8 @@ typedef struct {
     uint32_t slot;
     mpv_handle *mpv;
     pthread_t thread;
-    int event_fd;
+    int event_fd; // a timer, set to wake the UI thread
+    _Atomic int64_t next_wake;
 
     pthread_mutex_t mu; // never held while calling mpv, whose callbacks take it
     pthread_cond_t changed;
@@ -109,6 +113,12 @@ static int64_t now_ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec * 1000 * MS + t.tv_nsec;
+}
+
+static void wake_ui(Engine *e) {
+    int64_t at = atomic_load(&e->next_wake);
+    struct itimerspec timer = {.it_value = {.tv_sec = at / (1000 * MS), .tv_nsec = at % (1000 * MS)}};
+    timerfd_settime(e->event_fd, TFD_TIMER_ABSTIME, &timer, NULL);
 }
 
 // Render thread
@@ -316,14 +326,14 @@ static void *render_main(void *data) {
     e->started = true;
     pthread_cond_broadcast(&e->changed);
     pthread_mutex_unlock(&e->mu);
-    eventfd_write(e->event_fd, 1);
+    wake_ui(e);
     return NULL;
 }
 
 // UI thread
 
 static void on_wakeup(void *data) {
-    eventfd_write(((Engine *)data)->event_fd, 1);
+    wake_ui(data);
 }
 
 static bool open_textures(Engine *e, Target *t) {
@@ -348,7 +358,12 @@ static bool start_mpv(Engine *e) {
         if (status < 0) return fail(&last_error, "mpv refused %s=%s: %s", options[i][0], options[i][1], mpv_error_string(status));
     }
     mpv_set_wakeup_callback(e->mpv, on_wakeup, e);
-    mpv_observe_property(e->mpv, 0, "hwdec-current", MPV_FORMAT_STRING);
+    static char const *const observed[] = {
+        "path", "time-pos", "duration", "pause", "seeking", "volume", "mute", "speed", "hwdec-current", "track-list",
+    };
+    for (size_t i = 0; i < sizeof observed / sizeof *observed; i++) {
+        mpv_observe_property(e->mpv, 0, observed[i], MPV_FORMAT_STRING);
+    }
     status = mpv_initialize(e->mpv);
     return status >= 0 || fail(&last_error, "mpv did not start: %s", mpv_error_string(status));
 }
@@ -402,8 +417,9 @@ uint64_t bleedeo_engine_open(uint64_t host, uint32_t slot) {
     pthread_condattr_setclock(&clock, CLOCK_MONOTONIC);
     pthread_cond_init(&e->changed, &clock);
     pthread_condattr_destroy(&clock);
-    e->event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (e->event_fd < 0) fail(&last_error, "cannot create an eventfd: %s", strerror(errno));
+    e->next_wake = 1; // a timer set to 0 never fires
+    e->event_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (e->event_fd < 0) fail(&last_error, "cannot create a timer: %s", strerror(errno));
     else if (start_mpv(e) && start_rendering(e)) return (uint64_t)e;
     bleedeo_engine_close((uint64_t)e);
     return 0;
@@ -619,10 +635,9 @@ static bool put_event(Engine *e, FILE *out, mpv_event const *event) {
     }
     case MPV_EVENT_PROPERTY_CHANGE: {
         mpv_event_property const *property = event->data;
-        if (property->format != MPV_FORMAT_STRING) return false;
         fputs("\"property-change\"", out);
         put_field(out, "name", property->name);
-        put_field(out, "data", *(char **)property->data);
+        if (property->format == MPV_FORMAT_STRING) put_field(out, "data", *(char **)property->data);
         return true;
     }
     case MPV_EVENT_COMMAND_REPLY:
@@ -671,8 +686,8 @@ static bool take_event(Engine *e) {
 
 int32_t bleedeo_engine_next_event(uint64_t handle, uint8_t *buf, size_t cap) {
     Engine *e = (Engine *)handle;
-    eventfd_t wakeups;
-    eventfd_read(e->event_fd, &wakeups);
+    uint64_t fired;
+    if (read(e->event_fd, &fired, sizeof fired) == sizeof fired) atomic_store(&e->next_wake, now_ns() + WAKE_INTERVAL_NS);
     if (!e->event && !take_event(e)) return 0;
     size_t len = strlen(e->event);
     if (len > cap) return -(int32_t)len;

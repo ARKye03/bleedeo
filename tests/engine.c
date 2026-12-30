@@ -379,6 +379,9 @@ static void bad_commands_are_refused(void) {
     CHECK(command(e, "[\"no-such-command\"]") < 0);
     CHECK(command(e, " [ \"set\" , \"speed\" , 1.5e0 ] ") == 0);
     CHECK(command(e, "[\"set\", \"mute\", true]") == 0);
+    CHECK(command(e, "[\"set\", \"aid\", \"no\"]") == 0);
+    CHECK(command(e, "[\"frame-step\", 1, \"play\"]") == 0);
+    CHECK(command(e, "[\"frame-step\", -2, \"seek\"]") == 0);
     CHECK(command(e, "[\"seek\", 5]") == 0);
     CHECK(strstr(wait_for(host, e, "\"command-failed\""), "\"error\":\""));
     CHECK(set(e, "no-such-property", "1") < 0 || *wait_for(host, e, "\"command-failed\""));
@@ -388,15 +391,80 @@ static void bad_commands_are_refused(void) {
 static void hardware_decoding_is_reported(void) {
     uint64_t host = open_host(), e = open_engine(host);
     load(e, clip);
-    CHECK(strstr(wait_for(host, e, "\"hwdec-current\""), "\"data\":\"vaapi\""));
+    CHECK(strstr(wait_for(host, e, "\"hwdec-current\",\"data\""), "\"data\":\"vaapi\""));
     close_all(host, e);
     setenv("LIBVA_DRIVER_NAME", "missing", 1);
     host = open_host(), e = open_engine(host);
     present_app_scene(host);
     load(e, clip);
-    CHECK(strstr(wait_for(host, e, "\"hwdec-current\""), "\"data\":\"no\""));
+    CHECK(strstr(wait_for(host, e, "\"hwdec-current\",\"data\""), "\"data\":\"no\""));
     wait_published(host, 5);
     unsetenv("LIBVA_DRIVER_NAME");
+    close_all(host, e);
+}
+
+// Runs the UI for `ms` and keeps the last event for each property.
+static char last_value[10][512];
+static char const *const properties[10] = {"path", "time-pos", "duration", "pause", "seeking", "volume", "mute", "speed", "hwdec-current", "track-list"};
+
+static void collect(uint64_t host, uint64_t e, uint64_t ms) {
+    char event[4096], name[64];
+    memset(last_value, 0, sizeof last_value);
+    for (uint64_t end = now_ms() + ms; now_ms() < end; run_ui(host, 5)) {
+        for (int32_t len; (len = bleedeo_engine_next_event(e, (uint8_t *)event, sizeof event - 1)) > 0;) {
+            event[len] = 0;
+            for (int i = 0; i < 10; i++) {
+                snprintf(name, sizeof name, "\"name\":\"%s\"", properties[i]);
+                if (strstr(event, name)) snprintf(last_value[i], sizeof last_value[i], "%s", event);
+            }
+        }
+    }
+}
+
+static char const *value_of(char const *property) {
+    for (int i = 0; i < 10; i++) {
+        if (strcmp(properties[i], property) == 0) return last_value[i];
+    }
+    return "";
+}
+
+static void the_player_state_is_reported(void) {
+    uint64_t host = open_host(), e = open_engine(host);
+    present_app_scene(host);
+    CHECK(set(e, "volume", "40") == 0 && set(e, "mute", "yes") == 0 && set(e, "speed", "0.5") == 0);
+    load(e, clip);
+    collect(host, e, 1000);
+    CHECK(strstr(value_of("path"), "clip.mkv\""));
+    CHECK(strstr(value_of("duration"), "\"data\":\"2.0"));
+    CHECK(strstr(value_of("time-pos"), "\"data\":\"0."));
+    CHECK(strstr(value_of("pause"), "\"data\":\"no\""));
+    CHECK(strstr(value_of("seeking"), "\"data\":\"no\""));
+    CHECK(strstr(value_of("volume"), "\"data\":\"40"));
+    CHECK(strstr(value_of("mute"), "\"data\":\"yes\""));
+    CHECK(strstr(value_of("speed"), "\"data\":\"0.5"));
+    CHECK(strstr(value_of("track-list"), "\\\"type\\\":\\\"video\\\""));
+    CHECK(command(e, "[\"stop\"]") == 0);
+    collect(host, e, 500);
+    CHECK(*value_of("duration") && !strstr(value_of("duration"), "\"data\""));
+    close_all(host, e);
+}
+
+// The position changes with every frame, and each wakeup makes the window redraw its controls.
+static void playing_wakes_the_window_only_so_often(void) {
+    uint64_t host = open_host(), e = open_engine(host);
+    present_app_scene(host);
+    load(e, clip);
+    wait_published(host, 5);
+    struct pollfd fd = {.fd = bleedeo_engine_event_fd(e), .events = POLLIN};
+    uint8_t buf[4096];
+    int wakeups = 0;
+    for (uint64_t end = now_ms() + 1000; now_ms() < end; run_ui(host, 1)) {
+        if (poll(&fd, 1, 0) != 1) continue;
+        wakeups++;
+        while (bleedeo_engine_next_event(e, buf, sizeof buf) > 0) {}
+    }
+    CHECK(wakeups >= 5 && wakeups <= 11);
+    if (failures) fprintf(stderr, "%d wakeups\n", wakeups);
     close_all(host, e);
 }
 
@@ -476,6 +544,8 @@ int main(int argc, char **argv) {
     events_wake_the_fd_and_wait_for_a_big_enough_buffer();
     bad_commands_are_refused();
     hardware_decoding_is_reported();
+    the_player_state_is_reported();
+    playing_wakes_the_window_only_so_often();
     broken_drawing_is_fatal();
     unsupported_machines_get_a_reason();
     return failures != 0;

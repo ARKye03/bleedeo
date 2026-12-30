@@ -1,0 +1,201 @@
+namespace bleedeo.player
+
+priv const TRACKS: str = "[{\"id\":1,\"type\":\"video\",\"selected\":true,\"codec\":\"hevc\"},{\"id\":1,\"type\":\"audio\",\"title\":\"Main\",\"lang\":\"jpn\",\"selected\":true},{\"id\":2,\"type\":\"audio\",\"lang\":\"eng\",\"selected\":false},{\"id\":1,\"type\":\"sub\",\"external\":true,\"selected\":false}]"
+
+priv fn folded(events: Vec<str>) -> State fails { Error } {
+    let state = State {}
+    for event in events { let _ = fold(mut state, event)? }
+    state
+}
+
+priv fn failure_of(event: str) -> Option<Error> {
+    let state = State {}
+    (try fold(mut state, event)).err()
+}
+
+test "seek command uses keyframes" {
+    assert command_of(.SeekBy { ms: 600000, mode: .Keyframe }) == "[\"seek\",600,\"relative+keyframes\"]"
+    assert command_of(.SeekBy { ms: -600000, mode: .Keyframe }) == "[\"seek\",-600,\"relative+keyframes\"]"
+}
+
+test "seek command is exact" {
+    assert command_of(.SeekTo { ms: 1500, mode: .Exact }) == "[\"seek\",1.5,\"absolute+exact\"]"
+}
+
+test "paths are data" {
+    let path = "-a \"b\" 'c' \\d\n[e],\u{1b} é.mkv"
+    let args = std.json.decode<Vec<str>>(command_of(.Load { path: path.clone() }))?
+    assert args == ["loadfile", path]
+}
+
+test "steps go forward by playing and back by seeking" {
+    assert command_of(.Step { frames: 1 }) == "[\"frame-step\",1,\"play\"]"
+    assert command_of(.Step { frames: -2 }) == "[\"frame-step\",-2,\"seek\"]"
+}
+
+test "switches and tracks are properties" {
+    assert command_of(.SetPaused { on: true }) == "[\"set\",\"pause\",true]"
+    assert command_of(.SetMuted { on: false }) == "[\"set\",\"mute\",false]"
+    assert command_of(.Select { kind: .Video, id: 1 }) == "[\"set\",\"vid\",1]"
+    assert command_of(.Select { kind: .Audio, id: 2 }) == "[\"set\",\"aid\",2]"
+    assert command_of(.Select { kind: .Sub, id: 0 }) == "[\"set\",\"sid\",\"no\"]"
+}
+
+test "volume is clamped" {
+    assert command_of(.SetVolume { percent: 250 }) == "[\"set\",\"volume\",100]"
+    assert command_of(.SetVolume { percent: -5 }) == "[\"set\",\"volume\",0]"
+    assert command_of(.SetVolume { percent: 40 }) == "[\"set\",\"volume\",40]"
+}
+
+test "speed is clamped" {
+    assert command_of(.SetSpeed { speed: 9.0 }) == "[\"set\",\"speed\",4]"
+    assert command_of(.SetSpeed { speed: 0.0 }) == "[\"set\",\"speed\",0.25]"
+    assert command_of(.SetSpeed { speed: 1.5 }) == "[\"set\",\"speed\",1.5]"
+}
+
+test "state follows events" {
+    let state = folded([
+        property("path", "a \"b\".mkv"),
+        property("duration", "7200.480000"),
+        property("time-pos", "1.041667"),
+        property("pause", "yes"),
+        property("seeking", "yes"),
+        property("volume", "55.000000"),
+        property("mute", "yes"),
+        property("speed", "1.500000"),
+        property("hwdec-current", "vaapi"),
+        property("track-list", TRACKS),
+        property("seeking", "no"),
+    ])?
+    assert state == State {
+        path: "a \"b\".mkv"
+        pos_ms: 1042
+        dur_ms: 7200480
+        paused: true
+        seeking: false
+        volume: 55
+        muted: true
+        speed: 1.5
+        hwdec: "vaapi"
+        tracks: [
+            Track { id: 1, kind: .Video, title: "", lang: "", selected: true, external: false },
+            Track { id: 1, kind: .Audio, title: "Main", lang: "jpn", selected: true, external: false },
+            Track { id: 2, kind: .Audio, title: "", lang: "eng", selected: false, external: false },
+            Track { id: 1, kind: .Sub, title: "", lang: "", selected: false, external: true },
+        ]
+    }
+}
+
+test "only a new value is a change" {
+    let state = State {}
+    assert fold(mut state, property("time-pos", "2.0"))?
+    assert !fold(mut state, property("time-pos", "2.0"))?
+}
+
+test "a property that is gone falls back to its default" {
+    let state = folded([property("duration", "10.0"), property("track-list", TRACKS)])?
+    assert fold(mut state, "{\"event\":\"property-change\",\"name\":\"duration\"}")?
+    assert fold(mut state, "{\"event\":\"property-change\",\"name\":\"track-list\"}")?
+    assert state == State {}
+}
+
+test "values that make no sense are ignored" {
+    let state = folded([property("duration", "10.0"), property("speed", "2.0")])?
+    let before = state.clone()
+    for bad in ["x", "nan", "inf", "1e300"] {
+        assert !fold(mut state, property("duration", bad))?
+    }
+    assert !fold(mut state, property("speed", "nan"))?
+    assert !fold(mut state, property("track-list", "[{]"))?
+    assert state == before
+}
+
+test "unknown events are ignored" {
+    provide { FakePlayer } {
+        FakePlayer.Control.emit_property("time-pos", "3.0")
+        let state = State {}
+        assert Player.poll(mut state)?
+        let before = state.clone()
+        for event in ["{\"event\":\"file-loaded\"}", "{\"event\":\"end-file\",\"reason\":\"stop\"}", property("no-such-property", "1"), "nonsense", ""] {
+            FakePlayer.Control.emit(event)
+        }
+        assert !Player.poll(mut state)?
+        assert state == before
+    }
+}
+
+test "failures say what went wrong" {
+    assert failure_of( "{\"event\":\"end-file\",\"reason\":\"error\",\"file_error\":\"loading failed\",\"path\":\"a.mkv\"}")
+        == .Some(.BadFile { path: "a.mkv", reason: "loading failed" })
+    assert failure_of( "{\"event\":\"fatal\",\"error\":\"why\"}") == .Some(.Engine { reason: "why" })
+    assert failure_of( "{\"event\":\"command-failed\",\"error\":\"why\"}") == .Some(.Refused { reason: "why" })
+}
+
+test "a failure leaves later events for the next poll" {
+    provide { FakePlayer } {
+        FakePlayer.Control.emit("{\"event\":\"command-failed\",\"error\":\"why\"}")
+        FakePlayer.Control.emit_property("time-pos", "3.0")
+        let state = State {}
+        assert (try Player.poll(mut state)) == .Err(.Refused { reason: "why" })
+        assert state.pos_ms == 0
+        assert Player.poll(mut state)?
+        assert state.pos_ms == 3000
+    }
+}
+
+test "the fake records calls in order and does nothing until told to" {
+    provide { FakePlayer } {
+        Player.load("a.mkv")?
+        Player.set_paused(true)?
+        Player.seek_by(5000, .Exact)?
+        let state = State {}
+        assert !Player.poll(mut state)?
+        assert state == State {}
+        assert FakePlayer.Control.calls() == [
+            .Load { path: "a.mkv" }, .SetPaused { on: true }, .SeekBy { ms: 5000, mode: .Exact },
+        ]
+        FakePlayer.Control.advance(1000)
+        assert Player.poll(mut state)?
+        assert state == State { path: "a.mkv", paused: true, pos_ms: 5000 }
+        assert !Player.poll(mut state)?
+    }
+}
+
+test "the fake plays on at its speed until the end" {
+    provide { FakePlayer } {
+        let state = State {}
+        FakePlayer.Control.emit_property("duration", "10.0")
+        Player.load("a.mkv")?
+        Player.set_speed(2.0)?
+        FakePlayer.Control.advance(1500)
+        let _ = Player.poll(mut state)?
+        assert state.pos_ms == 3000
+        FakePlayer.Control.advance(60000)
+        let _ = Player.poll(mut state)?
+        assert state.pos_ms == 10000
+        Player.seek_by(-60000, .Keyframe)?
+        FakePlayer.Control.advance(0)
+        let _ = Player.poll(mut state)?
+        assert state.pos_ms == 0
+    }
+}
+
+test "the fake obeys every other call" {
+    provide { FakePlayer } {
+        let state = State {}
+        FakePlayer.Control.emit_property("track-list", TRACKS)
+        Player.set_volume(300)?
+        Player.set_muted(true)?
+        Player.select(.Audio, 2)?
+        Player.select(.Video, 0)?
+        Player.seek_to(1000, .Exact)?
+        Player.step(-1)?
+        FakePlayer.Control.advance(1000)
+        let _ = Player.poll(mut state)?
+        assert state.volume == 100 && state.muted
+        let selected: Vec<bool> = []
+        for track in state.tracks { selected.push(track.selected) }
+        assert selected == [false, false, true, false]
+        assert state.paused && state.pos_ms == 960
+    }
+}

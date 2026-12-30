@@ -15,10 +15,12 @@ int32_t bleedeo_engine_command(uint64_t e, const uint8_t *json, size_t len);
 int32_t bleedeo_engine_set(uint64_t e, const uint8_t *name, size_t name_len, const uint8_t *value, size_t value_len);
 // Copies one event and answers its length, or 0 when there is none. An event that does not fit stays
 // queued, and the answer is its length made negative. Events are JSON objects in the format of mpv's
-// IPC protocol; a failed end-file also has the "path". Two are ours: "command-failed" with "error",
-// and "fatal" with "error" when drawing cannot go on.
+// IPC protocol, with two differences: the "data" of a property-change is always a string, and a failed
+// end-file also has the "path". Two events are ours: "command-failed" with "error", and "fatal" with
+// "error" when drawing cannot go on.
 int32_t bleedeo_engine_next_event(uint64_t e, uint8_t *buf, size_t cap);
-// Readable when there may be events. bleedeo_engine_next_event resets it, so call that until it answers 0.
+// Readable when there may be events, but at most ten times a second. bleedeo_engine_next_event resets
+// it, so call that until it answers 0.
 int32_t bleedeo_engine_event_fd(uint64_t e);
 // Matches the picture to the window's size. Does nothing if that has not changed.
 void bleedeo_engine_resize(uint64_t e);

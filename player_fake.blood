@@ -1,0 +1,111 @@
+namespace bleedeo.player
+
+/// What a test does to `FakePlayer`.
+pub service FakePlayer.Control {
+    /// Every call so far, oldest first.
+    fn calls() -> Vec<Call>
+    /// Carries out the calls made since the last time, then plays on for `ms`.
+    fn advance(ms: i64)
+    /// Adds an engine event, such as a failure.
+    fn emit(event: str)
+    /// Adds the event that mpv property `name` is now `value`.
+    fn emit_property(name: str, value: str)
+}
+
+/// An mpv event that says property `name` is now `value`.
+priv fn property(name: str, value: str) -> str {
+    std.json.encode(Event { event: "property-change", name: name.clone(), data: .Some(value.clone()) })
+}
+
+/// A `Player` without a window or mpv. Nothing happens until `advance` or `emit`, and `Player.poll`
+/// then sees it as events, as it does with mpv. A frame lasts 40 ms.
+pub layer FakePlayer: Player, FakePlayer.Control {
+    let fake: std.sync.Shared<std.sync.Mutex<Fake>> = std.sync.Shared.new_mutex<Fake>(Fake {})
+    fn load(path: str) { record(fake, .Load { path: path.clone() }) }
+    fn set_paused(on: bool) { record(fake, .SetPaused { on }) }
+    fn seek_to(ms: i64, mode: SeekMode) { record(fake, .SeekTo { ms, mode }) }
+    fn seek_by(ms: i64, mode: SeekMode) { record(fake, .SeekBy { ms, mode }) }
+    fn step(frames: i64) { record(fake, .Step { frames }) }
+    fn set_volume(percent: i64) { record(fake, .SetVolume { percent }) }
+    fn set_muted(on: bool) { record(fake, .SetMuted { on }) }
+    fn set_speed(speed: f64) { record(fake, .SetSpeed { speed }) }
+    fn select(kind: TrackKind, id: i64) { record(fake, .Select { kind, id }) }
+    fn poll(mut state: State) -> bool fails { Error } {
+        std.sync.Shared.with_mutex(fake, { mut f => poll_fake(mut f, mut state)? })
+    }
+    fn calls() -> Vec<Call> { std.sync.Shared.with_mutex(fake, { mut f => f.calls.clone() }) }
+    fn advance(ms: i64) { std.sync.Shared.with_mutex(fake, { mut f => advance_fake(mut f, ms) }) }
+    fn emit(event: str) { std.sync.Shared.with_mutex(fake, { mut f => push_event(mut f, event) }) }
+    fn emit_property(name: str, value: str) { std.sync.Shared.with_mutex(fake, { mut f => report(mut f, name, value) }) }
+}
+
+priv struct Fake {
+    calls: Vec<Call> = []
+    done: u64 = 0
+    events: Vec<str> = []
+    told: u64 = 0
+    /// What the player is really doing, which `Player.poll` has yet to tell.
+    now: State = State {}
+}
+
+priv fn record(fake: std.sync.Shared<std.sync.Mutex<Fake>>, move call: Call) {
+    std.sync.Shared.with_mutex(fake, { mut f => f.calls.push(move call) })
+}
+
+priv fn poll_fake(mut f: Fake, mut state: State) -> bool fails { Error } {
+    let changed = false
+    while f.told < f.events.len() {
+        f.told += 1
+        if fold(mut state, f.events[f.told - 1])? { changed = true }
+    }
+    changed
+}
+
+priv fn push_event(mut f: Fake, event: str) {
+    let _ = fold(mut f.now, event) ?? false
+    f.events.push(event.clone())
+}
+
+priv fn report(mut f: Fake, name: str, value: str) { push_event(mut f, property(name, value)) }
+
+priv fn flag(on: bool) -> str { if on { "yes" } else { "no" } }
+
+priv fn move_to(mut f: Fake, ms: i64) {
+    let end = if f.now.dur_ms > 0 { f.now.dur_ms } else { std.i64.MAX }
+    report(mut f, "time-pos", "${std.num.clamp(ms, 0, end).to_f64() / 1000.0}")
+}
+
+priv fn advance_fake(mut f: Fake, ms: i64) {
+    while f.done < f.calls.len() {
+        let call = f.calls[f.done].clone()
+        f.done += 1
+        carry_out(mut f, call)
+    }
+    if !f.now.paused && ms > 0 { move_to(mut f, f.now.pos_ms + (ms.to_f64() * f.now.speed).to_i64()) }
+}
+
+priv fn carry_out(mut f: Fake, call: Call) {
+    match call {
+        .Load { path } => {
+            report(mut f, "path", path)
+            move_to(mut f, 0)
+        }
+        .SetPaused { on } => report(mut f, "pause", flag(on))
+        .SeekTo { ms, .. } => move_to(mut f, ms)
+        .SeekBy { ms, .. } => move_to(mut f, f.now.pos_ms + ms)
+        .Step { frames } => {
+            report(mut f, "pause", "yes")
+            move_to(mut f, f.now.pos_ms + frames * 40)
+        }
+        .SetVolume { percent } => report(mut f, "volume", "${clamp_volume(percent)}")
+        .SetMuted { on } => report(mut f, "mute", flag(on))
+        .SetSpeed { speed } => report(mut f, "speed", "${clamp_speed(speed)}")
+        .Select { kind, id } => {
+            let tracks = f.now.tracks.clone()
+            for track in mut tracks {
+                if track.kind == kind { track.selected = track.id == id }
+            }
+            report(mut f, "track-list", std.json.encode(tracks))
+        }
+    }
+}

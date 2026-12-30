@@ -1,61 +1,48 @@
 namespace bleedeo
 
-/// Draws into the window's video slot `SLOT` (`engine/engine.h`).
-pub extern service Engine {
-    fn open(host: u64, slot: u32) -> u64 = "bleedeo_engine_open"
-    fn last_error(mut buf: [u8]) -> i32 = "bleedeo_engine_last_error"
-    fn command(e: u64, json: [u8]) -> i32 = "bleedeo_engine_command"
-    fn next_event(e: u64, mut buf: [u8]) -> i32 = "bleedeo_engine_next_event"
-    fn event_fd(e: u64) -> i32 = "bleedeo_engine_event_fd"
-    fn resize(e: u64) = "bleedeo_engine_resize"
-    fn close(e: u64) = "bleedeo_engine_close"
-}
-
+/// The window's video slot that the player draws into.
 priv const SLOT: u32 = 1
 
 @derive(Copy, Eq, Show)
 priv enum Msg { TogglePause, Back, Forward, ToggleFullscreen, Quit, Wake }
 
-@derive(Copy)
-priv struct Player { engine: u64 = 0 }
-
-@derive(std.Json)
-priv struct Event {
-    event: str = ""
-    name: str = ""
-    data: str = ""
-    reason: str = ""
-    file_error: str = ""
-    path: str = ""
-    error: str = ""
-}
-
-@derive(Eq, Show)
-priv enum Notice {
-    Nothing
-    Warn { text: str }
-    Stop { text: str }
-}
-
-/// The mpv command that `msg` stands for, if any.
-priv fn command_of(msg: Msg) -> Option<Vec<str>> {
+/// What `msg` asks of the player. `state` shows the result at once, without waiting for the player.
+priv fn control(msg: Msg, mut state: player.State) needs { player.Player } fails { player.Error } {
     match msg {
-        .TogglePause => .Some(["cycle", "pause"])
-        .Back => .Some(["seek", "-600", "relative+keyframes"])
-        .Forward => .Some(["seek", "600", "relative+keyframes"])
-        _ => .None
+        .TogglePause => {
+            state.paused = !state.paused
+            player.Player.set_paused(state.paused)?
+        }
+        .Back => player.Player.seek_by(-600000, .Keyframe)?
+        .Forward => player.Player.seek_by(600000, .Keyframe)?
+        _ => {}
     }
 }
 
-priv fn notice_of(json: str) -> Notice {
-    let e = std.json.decode<Event>(json) ?? Event {}
-    match e.event {
-        "fatal" => .Stop { text: e.error }
-        "end-file" if e.reason == "error" => .Stop { text: "cannot play ${std.text.escape_term_hazards(e.path)}: ${e.file_error}" }
-        "command-failed" => .Warn { text: "mpv: ${e.error}" }
-        "property-change" if e.name == "hwdec-current" && e.data == "no" => .Warn { text: "no hardware decoding for this video, so it plays in software" }
-        _ => .Nothing
+/// Prints what went wrong, and answers whether the player has to stop.
+priv fn report(e: player.Error) -> bool needs { std.sys.Stdio } {
+    match e {
+        .BadFile { path, reason } => std.sys.Stdio.eprintln("bleedeo: cannot play ${std.text.escape_term_hazards(path)}: $reason")
+        .Engine { reason } => std.sys.Stdio.eprintln("bleedeo: $reason")
+        .Refused { reason } => {
+            std.sys.Stdio.eprintln("bleedeo: mpv: $reason")
+            return false
+        }
     }
+    true
+}
+
+/// Brings `state` up to date, and answers whether the player has to stop.
+priv fn refresh(mut state: player.State) -> bool needs { player.Player, std.sys.Stdio } {
+    let hardware = state.hwdec != "no"
+    let stop = false
+    while (try player.Player.poll(mut state)) is .Err(e) {
+        if report(e) { stop = true }
+    }
+    if hardware && state.hwdec == "no" {
+        std.sys.Stdio.eprintln("bleedeo: no hardware decoding for this video, so it plays in software")
+    }
+    stop
 }
 
 priv fn draw(mut v: ui.View<Msg>) {
@@ -71,37 +58,45 @@ priv fn draw(mut v: ui.View<Msg>) {
     }
 }
 
-priv fn text_of(buf: Vec<u8>, len: i32) -> str {
-    std.text.from_utf8_slice(buf[0..std.num.min(len.to_u64(), buf.len())]) ?? ""
+priv fn window(mut sh: ui.app.Shell<ui.app.Main, Msg>, path: str) {
+    sh.window(ui.app.MAIN, path, 1280.0, 720.0)
+    sh.on_close(.Quit)
 }
 
-priv fn next_event(engine: u64) -> Option<str> needs { Engine } {
-    let buf: Vec<u8> = Vec.filled(4096, 0)
-    let len = Engine.next_event(engine, mut buf)
-    if len < 0 {
-        buf = Vec.filled((-len).to_u64(), 0)
-        len = Engine.next_event(engine, mut buf)
-    }
-    if len > 0 { .Some(text_of(buf, len)) } else { .None }
-}
-
-priv fn play(path: str) -> u8 needs { ui.WindowHost, Engine, std.sys.Stdio } {
-    let status: u8 = 0
-    let r = ui.app.Runner.open<ui.app.Main, Msg>()
-    defer r.close()
-    let player = Player {}
-    // Declared later, so it runs before the window closes.
-    defer Engine.close(player.engine)
+/// Answers false if there is no window to play in.
+priv fn open_window(mut r: ui.app.Runner<ui.app.Main, Msg>, path: str) -> bool needs { ui.WindowHost, std.sys.Stdio } {
+    let state = player.State {}
     while r.next(
-        mut player,
-        { p, mut sh =>
-            sh.window(ui.app.MAIN, path, 1280.0, 720.0)
-            sh.on_close(.Quit)
-            if p.engine == 0 { sh.frame() } else { sh.fd(Engine.event_fd(p.engine), .Wake) }
+        mut state,
+        { _s, mut sh =>
+            window(mut sh, path)
+            sh.frame()
         },
-        { _id, _p, mut v => draw(mut v) },
-        { mut p, move msg, mut cmds =>
-            if command_of(msg) is .Some(command) { let _ = Engine.command(p.engine, std.json.encode(command)) }
+        { _id, _s, mut v => draw(mut v) },
+        { mut _s, move msg, mut cmds => if msg == .Quit { cmds.quit() } },
+    ) {
+        // The runner would try to open the window again on every turn.
+        if r.has_open_error(ui.app.MAIN) { break }
+        if r.is_open(ui.app.MAIN) { return true }
+    }
+    if r.has_open_error(ui.app.MAIN) { std.sys.Stdio.eprintln("bleedeo: cannot open a window") }
+    false
+}
+
+/// Answers whether playback ended without a problem.
+priv fn play(mut r: ui.app.Runner<ui.app.Main, Msg>, path: str) -> bool needs { ui.WindowHost, player.Player, player.Player.Window, std.sys.Stdio } fails { player.Error } {
+    let ok = true
+    let state = player.State {}
+    player.Player.load(path)?
+    while r.next(
+        mut state,
+        { _s, mut sh =>
+            window(mut sh, path)
+            sh.fd(player.Player.Window.event_fd(), .Wake)
+        },
+        { _id, _s, mut v => draw(mut v) },
+        { mut s, move msg, mut cmds =>
+            if (try control(msg, mut s)) is .Err(e) { let _ = report(e) }
             match msg {
                 .ToggleFullscreen => cmds.fullscreen()
                 .Quit => cmds.quit()
@@ -109,50 +104,34 @@ priv fn play(path: str) -> u8 needs { ui.WindowHost, Engine, std.sys.Stdio } {
             }
         },
     ) {
-        if player.engine == 0 {
-            // The runner would try to open the window again on every turn.
-            if r.has_open_error(ui.app.MAIN) { break }
-            if !r.is_open(ui.app.MAIN) { continue }
-            player.engine = Engine.open(r.window_handle(ui.app.MAIN), SLOT)
-            if player.engine == 0 {
-                let buf: Vec<u8> = Vec.filled(256, 0)
-                let len = Engine.last_error(mut buf)
-                std.sys.Stdio.eprintln("bleedeo: ${text_of(buf, len)}")
-                status = 1
-                r.request_quit()
-                continue
-            }
-            let load: Vec<str> = ["loadfile", path.clone()]
-            let _ = Engine.command(player.engine, std.json.encode(load))
-        }
-        Engine.resize(player.engine)
-        while next_event(player.engine) is .Some(json) {
-            match notice_of(json) {
-                .Nothing => {}
-                .Warn { text } => std.sys.Stdio.eprintln("bleedeo: $text")
-                .Stop { text } => {
-                    std.sys.Stdio.eprintln("bleedeo: $text")
-                    status = 1
-                    r.request_quit()
-                }
-            }
+        player.Player.Window.resize()
+        if refresh(mut state) {
+            ok = false
+            r.request_quit()
         }
     }
-    if r.has_open_error(ui.app.MAIN) {
-        std.sys.Stdio.eprintln("bleedeo: cannot open a window")
-        status = 1
+    ok
+}
+
+priv fn run(path: str) -> bool needs { ui.WindowHost, player.Engine, std.sys.Stdio } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    if !open_window(mut r, path) { return !r.has_open_error(ui.app.MAIN) }
+    try {
+        provide { player.Player.Live(r.window_handle(ui.app.MAIN), SLOT) } { play(mut r, path)? }
+    } catch {
+        e => !report(e)
     }
-    status
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, Engine } {
+    provide { std.sys.Host, ui.WindowHost, player.Engine } {
         let args = std.os.args()
         if args.len() != 1 {
             std.sys.Stdio.eprintln("usage: bleedeo <file>")
             return 2
         }
-        play(args[0])
+        if run(args[0]) { 0 } else { 1 }
     }
 }
 
@@ -180,24 +159,49 @@ test "each key does its job" {
     }
 }
 
-test "playback messages are mpv commands" {
-    assert command_of(.TogglePause) == .Some(["cycle", "pause"])
-    assert command_of(.Back) == .Some(["seek", "-600", "relative+keyframes"])
-    assert command_of(.Forward) == .Some(["seek", "600", "relative+keyframes"])
-    assert command_of(.ToggleFullscreen) is .None && command_of(.Quit) is .None && command_of(.Wake) is .None
+test "playback keys control the player" {
+    provide { player.FakePlayer } {
+        let state = player.State {}
+        for msg in [Msg.TogglePause, .TogglePause, .Back, .Forward, .ToggleFullscreen, .Quit, .Wake] { control(msg, mut state)? }
+        assert player.FakePlayer.Control.calls() == [
+            .SetPaused { on: true },
+            .SetPaused { on: false },
+            .SeekBy { ms: -600000, mode: .Keyframe },
+            .SeekBy { ms: 600000, mode: .Keyframe },
+        ]
+    }
 }
 
-test "events the user should know about become messages" {
-    assert notice_of("{\"event\":\"end-file\",\"reason\":\"error\",\"file_error\":\"loading failed\",\"path\":\"a \\\"b\\\".mkv\"}")
-        == .Stop { text: "cannot play a \"b\".mkv: loading failed" }
-    // A playlist can name files that would send commands to the terminal.
-    assert notice_of("{\"event\":\"end-file\",\"reason\":\"error\",\"file_error\":\"why\",\"path\":\"a\\u001b]0;b\\u0007\"}") is .Stop { text }
-        && !text.contains("\u{1b}") && !text.contains("\u{7}")
-    assert notice_of("{\"event\":\"end-file\",\"reason\":\"stop\"}") == .Nothing
-    assert notice_of("{\"event\":\"fatal\",\"error\":\"why\"}") == .Stop { text: "why" }
-    assert notice_of("{\"event\":\"command-failed\",\"error\":\"why\"}") == .Warn { text: "mpv: why" }
-    assert notice_of("{\"event\":\"property-change\",\"name\":\"hwdec-current\",\"data\":\"no\"}") is .Warn { .. }
-    assert notice_of("{\"event\":\"property-change\",\"name\":\"hwdec-current\",\"data\":\"vaapi\"}") == .Nothing
-    assert notice_of("{\"event\":\"file-loaded\"}") == .Nothing
-    assert notice_of("nonsense") == .Nothing
+/// Whether the player has to stop after `event`, and what the user is told.
+priv fn told(event: str) -> (bool, str) fails { std.Malformed } {
+    provide { player.FakePlayer, std.sys.Stdio.Capture } {
+        player.FakePlayer.Control.emit(event)
+        let state = player.State {}
+        let stop = refresh(mut state)
+        let _ = refresh(mut state)
+        (stop, std.sys.Stdio.Capture.stderr_text()?)
+    }
+}
+
+test "problems are told once" {
+    assert told("{\"event\":\"end-file\",\"reason\":\"error\",\"file_error\":\"loading failed\",\"path\":\"a \\\"b\\\".mkv\"}")?
+        == (true, "bleedeo: cannot play a \"b\".mkv: loading failed\n")
+    assert told("{\"event\":\"fatal\",\"error\":\"why\"}")? == (true, "bleedeo: why\n")
+    assert told("{\"event\":\"command-failed\",\"error\":\"why\"}")? == (false, "bleedeo: mpv: why\n")
+}
+
+test "software decoding is told once" {
+    provide { player.FakePlayer, std.sys.Stdio.Capture } {
+        let state = player.State {}
+        player.FakePlayer.Control.emit_property("hwdec-current", "vaapi")
+        assert !refresh(mut state) && std.sys.Stdio.Capture.stderr_text()? == ""
+        player.FakePlayer.Control.emit_property("hwdec-current", "no")
+        assert !refresh(mut state) && !refresh(mut state)
+        assert (std.sys.Stdio.Capture.stderr_text()?).split("no hardware decoding").len() == 2
+    }
+}
+
+test "file names cannot send commands to the terminal" {
+    let (_, text) = told("{\"event\":\"end-file\",\"reason\":\"error\",\"file_error\":\"why\",\"path\":\"a\\u001b]0;b\\u0007\"}")?
+    assert !text.contains("\u{1b}") && !text.contains("\u{7}")
 }

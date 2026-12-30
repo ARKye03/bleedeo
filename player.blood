@@ -1,0 +1,249 @@
+namespace bleedeo.player
+
+/// The C side, described in `engine/engine.h`. Use `Player` instead.
+pub extern service Engine {
+    fn open(host: u64, slot: u32) -> u64 = "bleedeo_engine_open"
+    fn last_error(mut buf: [u8]) -> i32 = "bleedeo_engine_last_error"
+    fn command(e: u64, json: [u8]) -> i32 = "bleedeo_engine_command"
+    fn next_event(e: u64, mut buf: [u8]) -> i32 = "bleedeo_engine_next_event"
+    fn event_fd(e: u64) -> i32 = "bleedeo_engine_event_fd"
+    fn resize(e: u64) = "bleedeo_engine_resize"
+    fn close(e: u64) = "bleedeo_engine_close"
+}
+
+@derive(Copy, Eq, Show)
+pub enum SeekMode { Keyframe, Exact }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TrackKind {
+    @std.Json(rename: "video") Video
+    @std.Json(rename: "audio") Audio
+    @std.Json(rename: "sub") Sub
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Track {
+    pub id: i64
+    @std.Json(rename: "type") pub kind: TrackKind
+    pub title: str = ""
+    pub lang: str = ""
+    pub selected: bool = false
+    pub external: bool = false
+}
+
+@derive(Eq, Show)
+pub struct State {
+    pub path: str = ""
+    pub pos_ms: i64 = 0
+    pub dur_ms: i64 = 0
+    pub paused: bool = false
+    pub seeking: bool = false
+    pub volume: i64 = 100
+    pub muted: bool = false
+    pub speed: f64 = 1.0
+    /// How the video is decoded: "no" in software, "" when that is not known yet.
+    pub hwdec: str = ""
+    pub tracks: Vec<Track> = []
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    BadFile { path: str, reason: str }
+    /// The player no longer works.
+    Engine { reason: str }
+    /// The player ignored a call, and goes on.
+    Refused { reason: str }
+}
+
+/// Calls take effect later: `poll` tells when, and also reports the ones that failed.
+pub service Player {
+    fn load(path: str) fails { Error }
+    fn set_paused(on: bool) fails { Error }
+    fn seek_to(ms: i64, mode: SeekMode) fails { Error }
+    fn seek_by(ms: i64, mode: SeekMode) fails { Error }
+    /// Moves by whole frames, backwards if negative, and pauses.
+    fn step(frames: i64) fails { Error }
+    /// In percent, kept within 0..=100.
+    fn set_volume(percent: i64) fails { Error }
+    fn set_muted(on: bool) fails { Error }
+    /// Kept within 0.25..=4.0.
+    fn set_speed(speed: f64) fails { Error }
+    /// Tracks count from 1 for each kind, and 0 turns that kind off.
+    fn select(kind: TrackKind, id: i64) fails { Error }
+    /// Brings `state` up to date and answers whether it changed. After a failure, which may also have
+    /// changed it, call again for the rest.
+    fn poll(mut state: State) -> bool fails { Error }
+}
+
+/// What the window that shows the video has to do for the player.
+pub service Player.Window {
+    /// Readable when `Player.poll` has news.
+    fn event_fd() -> i32
+    /// Matches the picture to the window's size. Cheap when that has not changed.
+    fn resize()
+}
+
+/// A call to `Player` as a value.
+@derive(Eq, Show)
+pub enum Call {
+    Load { path: str }
+    SetPaused { on: bool }
+    SeekTo { ms: i64, mode: SeekMode }
+    SeekBy { ms: i64, mode: SeekMode }
+    Step { frames: i64 }
+    SetVolume { percent: i64 }
+    SetMuted { on: bool }
+    SetSpeed { speed: f64 }
+    Select { kind: TrackKind, id: i64 }
+}
+
+priv fn text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+/// Whole numbers without a decimal point.
+priv fn decimal(x: f64) -> std.json.Value {
+    if std.f64.fract(x) == 0.0 { .from_i64(x.to_i64()) } else { .from_f64(x) }
+}
+
+priv fn set(name: str, move value: std.json.Value) -> Vec<std.json.Value> { [text("set"), text(name), move value] }
+
+priv fn seek(ms: i64, mode: SeekMode, from: str) -> Vec<std.json.Value> {
+    let how = match mode { .Keyframe => "keyframes", .Exact => "exact" }
+    [text("seek"), decimal(ms.to_f64() / 1000.0), text("$from+$how")]
+}
+
+/// The mpv command for `call`, as JSON.
+pub fn command_of(call: Call) -> str {
+    let command: Vec<std.json.Value> = match call {
+        .Load { path } => [text("loadfile"), text(path)]
+        .SetPaused { on } => set("pause", .Bool { value: on })
+        .SeekTo { ms, mode } => seek(ms, mode, "absolute")
+        .SeekBy { ms, mode } => seek(ms, mode, "relative")
+        // Playing is exact and quick for a few frames, but only goes forward.
+        .Step { frames } => [text("frame-step"), .from_i64(frames), text(if frames > 0 { "play" } else { "seek" })]
+        .SetVolume { percent } => set("volume", .from_i64(clamp_volume(percent)))
+        .SetMuted { on } => set("mute", .Bool { value: on })
+        .SetSpeed { speed } => set("speed", decimal(clamp_speed(speed)))
+        .Select { kind, id } => {
+            let name = match kind { .Video => "vid", .Audio => "aid", .Sub => "sid" }
+            set(name, if id > 0 { .from_i64(id) } else { text("no") })
+        }
+    }
+    std.json.encode(command)
+}
+
+priv fn clamp_volume(percent: i64) -> i64 { std.num.clamp(percent, 0, 100) }
+
+priv fn clamp_speed(speed: f64) -> f64 { std.f64.clamp(speed, 0.25, 4.0) }
+
+@derive(std.Json)
+priv struct Event {
+    event: str = ""
+    name: str = ""
+    data: Option<str> = .None
+    reason: str = ""
+    file_error: str = ""
+    path: str = ""
+    error: str = ""
+}
+
+/// Applies one engine event, written as JSON, and answers whether `state` changed.
+pub fn fold(mut state: State, json: str) -> bool fails { Error } {
+    let e = std.json.decode<Event>(json) ?? Event {}
+    match e.event {
+        "property-change" => set_property(mut state, e.name, e.data.clone())
+        "end-file" if e.reason == "error" => fail .BadFile { path: e.path.clone(), reason: e.file_error.clone() }
+        "command-failed" => fail .Refused { reason: e.error.clone() }
+        "fatal" => fail .Engine { reason: e.error.clone() }
+        _ => false
+    }
+}
+
+/// mpv sends no value for a property that does not apply, such as the duration while no file is open.
+priv fn set_property(mut state: State, name: str, move value: Option<str>) -> bool {
+    match name {
+        "path" => change(mut state.path, .Some(value ?? ""))
+        "hwdec-current" => change(mut state.hwdec, .Some(value ?? ""))
+        "time-pos" => change(mut state.pos_ms, whole(value ?? "0", 1000.0))
+        "duration" => change(mut state.dur_ms, whole(value ?? "0", 1000.0))
+        "volume" => change(mut state.volume, whole(value ?? "100", 1.0))
+        "speed" => change(mut state.speed, number(value ?? "1"))
+        "pause" => change(mut state.paused, .Some(value == .Some("yes")))
+        "seeking" => change(mut state.seeking, .Some(value == .Some("yes")))
+        "mute" => change(mut state.muted, .Some(value == .Some("yes")))
+        "track-list" => change(mut state.tracks, (try std.json.decode<Vec<Track>>(value ?? "[]")).ok())
+        _ => false
+    }
+}
+
+priv fn change<T: std.Eq>(mut old: T, move new: Option<T>) -> bool {
+    let .Some(value) = move new else { return false }
+    if old == value { return false }
+    old = move value
+    true
+}
+
+priv fn number(s: str) -> Option<f64> {
+    let x = std.num.parse_f64(s) ?? std.f64.NAN
+    if x.abs() < 1e12 { .Some(x) } else { .None }
+}
+
+priv fn whole(s: str, scale: f64) -> Option<i64> {
+    if number(s) is .Some(x) { .Some(std.f64.round(x * scale).to_i64()) } else { .None }
+}
+
+priv fn open_engine(window: u64, slot: u32) -> u64 needs { Engine } fails { Error } {
+    let engine = Engine.open(window, slot)
+    if engine == 0 {
+        let buf: Vec<u8> = Vec.filled(256, 0)
+        let len = Engine.last_error(mut buf)
+        fail .Engine { reason: text_of(buf, len) }
+    }
+    engine
+}
+
+priv fn close_engine(engine: u64) needs { Engine } { Engine.close(engine) }
+
+priv fn text_of(buf: Vec<u8>, len: i32) -> str {
+    std.text.from_utf8_slice(buf[0..std.num.min(len.to_u64(), buf.len())]) ?? ""
+}
+
+priv fn next_event(engine: u64) -> Option<str> needs { Engine } {
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    let len = Engine.next_event(engine, mut buf)
+    if len < 0 {
+        buf = Vec.filled((-len).to_u64(), 0)
+        len = Engine.next_event(engine, mut buf)
+    }
+    if len > 0 { .Some(text_of(buf, len)) } else { .None }
+}
+
+priv fn poll_engine(engine: u64, mut state: State) -> bool needs { Engine } fails { Error } {
+    let changed = false
+    while next_event(engine) is .Some(event) {
+        if fold(mut state, event)? { changed = true }
+    }
+    changed
+}
+
+priv fn send(engine: u64, call: Call) needs { Engine } fails { Error } {
+    let status = Engine.command(engine, command_of(call))
+    if status < 0 { fail .Refused { reason: "mpv error $status" } }
+}
+
+/// Plays in video slot `slot` of the open window `window`, and stops before that window can close.
+pub layer Player.Live(window: u64, slot: u32): Player, Player.Window needs { Engine } fails { Error } {
+    let engine: u64 = open_engine(window, slot)?
+    defer close_engine(engine)
+    fn load(path: str) fails { Error } { send(engine, .Load { path: path.clone() })? }
+    fn set_paused(on: bool) fails { Error } { send(engine, .SetPaused { on })? }
+    fn seek_to(ms: i64, mode: SeekMode) fails { Error } { send(engine, .SeekTo { ms, mode })? }
+    fn seek_by(ms: i64, mode: SeekMode) fails { Error } { send(engine, .SeekBy { ms, mode })? }
+    fn step(frames: i64) fails { Error } { if frames != 0 { send(engine, .Step { frames })? } }
+    fn set_volume(percent: i64) fails { Error } { send(engine, .SetVolume { percent })? }
+    fn set_muted(on: bool) fails { Error } { send(engine, .SetMuted { on })? }
+    fn set_speed(speed: f64) fails { Error } { send(engine, .SetSpeed { speed })? }
+    fn select(kind: TrackKind, id: i64) fails { Error } { send(engine, .Select { kind, id })? }
+    fn poll(mut state: State) -> bool fails { Error } { poll_engine(engine, mut state)? }
+    fn event_fd() -> i32 { Engine.event_fd(engine) }
+    fn resize() { Engine.resize(engine) }
+}
