@@ -10,8 +10,8 @@ priv enum Msg { TogglePause, Back, Forward, ToggleFullscreen, Quit, Wake }
 priv fn control(msg: Msg, mut state: player.State) needs { player.Player } fails { player.Error } {
     match msg {
         .TogglePause => {
+            player.Player.set_paused(!state.paused)?
             state.paused = !state.paused
-            player.Player.set_paused(state.paused)?
         }
         .Back => player.Player.seek_by(-600000, .Keyframe)?
         .Forward => player.Player.seek_by(600000, .Keyframe)?
@@ -41,6 +41,16 @@ priv fn refresh(mut state: player.State) -> bool needs { player.Player, std.sys.
     }
     if hardware && state.hwdec == "no" {
         std.sys.Stdio.eprintln("bleedeo: no hardware decoding for this video, so it plays in software")
+    }
+    stop
+}
+
+/// Carries out `msg`, and answers whether the player has to stop.
+priv fn handle(msg: Msg, mut state: player.State) -> bool needs { player.Player, std.sys.Stdio } {
+    // News from before this toggle would otherwise undo it in `state`, and the next toggle would repeat it.
+    let stop = msg == .TogglePause && refresh(mut state)
+    if (try control(msg, mut state)) is .Err(e) {
+        if report(e) { stop = true }
     }
     stop
 }
@@ -96,7 +106,10 @@ priv fn play(mut r: ui.app.Runner<ui.app.Main, Msg>, path: str) -> bool needs { 
         },
         { _id, _s, mut v => draw(mut v) },
         { mut s, move msg, mut cmds =>
-            if (try control(msg, mut s)) is .Err(e) { let _ = report(e) }
+            if handle(msg, mut s) {
+                ok = false
+                cmds.quit()
+            }
             match msg {
                 .ToggleFullscreen => cmds.fullscreen()
                 .Quit => cmds.quit()
@@ -120,7 +133,10 @@ priv fn run(path: str) -> bool needs { ui.WindowHost, player.Engine, std.sys.Std
     try {
         provide { player.Player.Live(r.window_handle(ui.app.MAIN), SLOT) } { play(mut r, path)? }
     } catch {
-        e => !report(e)
+        e => {
+            let _ = report(e)
+            false
+        }
     }
 }
 
@@ -169,6 +185,40 @@ test "playback keys control the player" {
             .SeekBy { ms: -600000, mode: .Keyframe },
             .SeekBy { ms: 600000, mode: .Keyframe },
         ]
+    }
+}
+
+test "quick toggles alternate" {
+    provide { player.FakePlayer, std.sys.Stdio.Capture } {
+        let state = player.State {}
+        for _ in 0..3 {
+            assert !handle(.TogglePause, mut state)
+            assert !refresh(mut state)
+            player.FakePlayer.Control.advance(0)
+        }
+        assert player.FakePlayer.Control.calls() == [.SetPaused { on: true }, .SetPaused { on: false }, .SetPaused { on: true }]
+    }
+}
+
+priv layer RefusingPlayer: player.Player {
+    fn load(path: str) fails { player.Error } { fail .Refused { reason: "why" } }
+    fn set_paused(on: bool) fails { player.Error } { fail .Refused { reason: "why" } }
+    fn seek_to(ms: i64, mode: player.SeekMode) fails { player.Error } { fail .Refused { reason: "why" } }
+    fn seek_by(ms: i64, mode: player.SeekMode) fails { player.Error } { fail .Refused { reason: "why" } }
+    fn step(frames: i64) fails { player.Error } { fail .Refused { reason: "why" } }
+    fn set_volume(percent: i64) fails { player.Error } { fail .Refused { reason: "why" } }
+    fn set_muted(on: bool) fails { player.Error } { fail .Refused { reason: "why" } }
+    fn set_speed(speed: f64) fails { player.Error } { fail .Refused { reason: "why" } }
+    fn select(kind: player.TrackKind, id: i64) fails { player.Error } { fail .Refused { reason: "why" } }
+    fn poll(mut state: player.State) -> bool { false }
+}
+
+test "a refused toggle leaves the state alone" {
+    provide { RefusingPlayer, std.sys.Stdio.Capture } {
+        let state = player.State {}
+        assert !handle(.TogglePause, mut state)
+        assert !state.paused
+        assert std.sys.Stdio.Capture.stderr_text()? == "bleedeo: mpv: why\n"
     }
 }
 
