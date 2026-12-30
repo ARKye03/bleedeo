@@ -23,7 +23,7 @@ priv fn good() -> Numbers {
 }
 
 priv fn missed(n: Numbers, mpv_drops: u64) -> Vec<str> {
-    [t.name.clone() for t in verdict(n, mpv_drops) if !t.met]
+    [t.name.clone() for t in verdict(n, .Some(mpv_drops)) if t.met == .Some(false)]
 }
 
 test "verdict passes good numbers" {
@@ -46,11 +46,17 @@ test "above 30 pictures a second, mpv sets the limit" {
     assert missed(fast, 2) == ["no more dropped pictures than mpv"]
 }
 
-test "a disturbed run is not valid" {
+test "a disturbed run is warned about, but valid" {
+    let mpv = Numbers { player: "mpv", shown: .None, redraws: .None, ..good() }
+    assert disturbances(Numbers { others_cpu: 50.0, ..good() }, mpv) == []
+    let busy = Numbers { others_cpu: 51.0, ..mpv.clone() }
+    assert disturbances(good(), busy) == ["other programs used 51% of a core while mpv was measured"]
+    assert problems(good(), busy) == []
+}
+
+test "a run that says little about the targets is not valid" {
     let mpv = Numbers { player: "mpv", shown: .None, redraws: .None, ..good() }
     assert problems(good(), mpv) == []
-    assert problems(Numbers { others_cpu: 50.0, ..good() }, mpv) == []
-    assert problems(good(), Numbers { others_cpu: 51.0, ..mpv.clone() }) == ["other programs used 51% of a core while mpv was measured"]
     assert problems(Numbers { shown: .Some(100), ..good() }, mpv) == ["the window was not shown: only 100 of about 360 pictures got there"]
     assert problems(good(), Numbers { width: 1280, height: 720, ..mpv.clone() }) == ["the players drew different sizes"]
 }
@@ -80,11 +86,42 @@ test "the report has both players' numbers and a verdict per target" {
     assert lines.contains("Nothing here tells whether mpv's window was visible, so watch it.")
 }
 
+/// The report's lines that judge a target.
+priv fn judged(text: str) -> Vec<str> {
+    [line.clone() for line in text.lines() if line.starts_with("pass  ") || line.starts_with("FAIL  ")]
+}
+
+test "a disturbed run is judged under a warning" {
+    let mpv = Numbers { player: "mpv", others_cpu: 80.0, shown: .None, ..good() }
+    let text = report_of(Numbers { drops: 1, ..good() }, mpv, [])
+    assert text.contains("WARNING: other programs used 80% of a core while mpv was measured\n")
+    assert judged(text) == [
+        "FAIL  no dropped pictures (provisional)",
+        "pass  95% of long jumps within 100 ms (provisional)",
+        "pass  at most 0.1% CPU while paused (provisional)",
+        "pass  no redraws while paused (provisional)",
+    ]
+    let quiet = report_of(good(), Numbers { others_cpu: 50.0, ..mpv.clone() }, [])
+    assert judged(quiet).len() == 4 && !quiet.contains("WARNING") && !quiet.contains("provisional")
+}
+
 test "a run that is not valid is not judged" {
     let mpv = Numbers { player: "mpv", shown: .None, ..good() }
     let text = report_of(good(), Numbers { others_cpu: 80.0, ..mpv.clone() }, ["the screen was locked"])
     assert text.contains("NOT VALID") && text.contains("the screen was locked") && text.contains("80% of a core")
-    assert !text.contains("pass") && !text.contains("FAIL")
+    assert judged(text) == []
+    for bad in [Numbers { unshown_s: .Some(3.0), ..good() }, Numbers { width: 1280, ..good() }] {
+        assert judged(report_of(bad, mpv, [])) == []
+    }
+}
+
+test "players with different decoders are not compared" {
+    let mpv = Numbers { player: "mpv", decoder: "no", fps: 60.0, drops: 9, shown: .None, ..good() }
+    let text = report_of(Numbers { fps: 60.0, shown: .Some(900), ..good() }, mpv, [])
+    assert text.contains("not judged  no more dropped pictures than mpv: the players used different decoders, vaapi and no\n")
+    assert judged(text).len() == 3
+    let slow = report_of(good(), Numbers { fps: 24.0, ..mpv.clone() }, [])
+    assert judged(slow).len() == 4 && slow.contains("the players used different decoders, vaapi and no")
 }
 
 test "numbers survive the trip through a file" {

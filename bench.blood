@@ -40,7 +40,11 @@ priv struct Numbers {
 }
 
 @derive(Eq, Show)
-priv struct Target { name: str, met: bool }
+priv struct Target {
+    name: str
+    /// None if there is nothing to judge it by.
+    met: Option<bool>
+}
 
 /// The `p`th percentile by nearest rank.
 priv fn percentile(values: Vec<f64>, p: u64) -> Option<f64> {
@@ -52,22 +56,34 @@ priv fn percentile(values: Vec<f64>, p: u64) -> Option<f64> {
 
 priv fn dropped(n: Numbers) -> u64 { n.drops + n.decoder_drops + n.replaced }
 
-/// Whether `n` meets each target. Plain mpv, which dropped `mpv_drops`, sets the limit above 30 pictures a second.
-priv fn verdict(n: Numbers, mpv_drops: u64) -> Vec<Target> {
+/// Whether `n` meets each target. Above 30 pictures a second plain mpv sets the limit: `mpv_drops`, or none if
+/// the two cannot be compared.
+priv fn verdict(n: Numbers, mpv_drops: Option<u64>) -> Vec<Target> {
     let drops = if n.fps > 30.0 {
-        Target { name: "no more dropped pictures than mpv", met: dropped(n) <= mpv_drops }
+        Target { name: "no more dropped pictures than mpv", met: if mpv_drops is .Some(most) { .Some(dropped(n) <= most) } else { .None } }
     } else {
-        Target { name: "no dropped pictures", met: dropped(n) == 0 }
+        Target { name: "no dropped pictures", met: .Some(dropped(n) == 0) }
     }
     [
         move drops,
-        Target { name: "95% of long jumps within 100 ms", met: (percentile(n.jumps_ms, 95) ?? std.f64.INFINITY) <= 100.0 },
-        Target { name: "at most 0.1% CPU while paused", met: n.paused_cpu <= 0.1 },
-        Target { name: "no redraws while paused", met: n.redraws == .Some(0) },
+        Target { name: "95% of long jumps within 100 ms", met: .Some((percentile(n.jumps_ms, 95) ?? std.f64.INFINITY) <= 100.0) },
+        Target { name: "at most 0.1% CPU while paused", met: .Some(n.paused_cpu <= 0.1) },
+        Target { name: "no redraws while paused", met: .Some(n.redraws == .Some(0)) },
     ]
 }
 
 priv fn whole_text(x: f64) -> str { std.text.fmt_f64_fixed(x, 0) }
+
+/// What may have made the numbers worse than they had to be.
+priv fn disturbances(ours: Numbers, mpv: Numbers) -> Vec<str> {
+    let found: Vec<str> = []
+    for n in [ours.clone(), mpv.clone()] {
+        if n.others_cpu > 50.0 {
+            found.push("other programs used ${whole_text(n.others_cpu)}% of a core while ${n.player} was measured")
+        }
+    }
+    found
+}
 
 /// Why the numbers say little about the targets, if they do.
 priv fn problems(ours: Numbers, mpv: Numbers) -> Vec<str> {
@@ -80,11 +96,6 @@ priv fn problems(ours: Numbers, mpv: Numbers) -> Vec<str> {
     }
     let unshown = ours.unshown_s ?? 0.0
     if unshown > 0.5 { found.push("the window showed nothing new for ${std.text.fmt_f64_fixed(unshown, 1)} s, as if it was hidden") }
-    for n in [ours.clone(), mpv.clone()] {
-        if n.others_cpu > 50.0 {
-            found.push("other programs used ${whole_text(n.others_cpu)}% of a core while ${n.player} was measured")
-        }
-    }
     if ours.width != mpv.width || ours.height != mpv.height { found.push("the players drew different sizes") }
     found
 }
@@ -129,13 +140,25 @@ priv fn report_of(ours: Numbers, mpv: Numbers, known: Vec<str>) -> str {
     row(mut s, "CPU of other programs", cpu_text(ours.others_cpu), cpu_text(mpv.others_cpu))
     s.push("\nBleedeo's jumps end when it presents the first new picture, mpv's when playback restarts, which is later.\n")
     s.push("Nothing here tells whether mpv's window was visible, so watch it.\n\n")
+    let warnings = disturbances(ours, mpv)
+    for warning in warnings { s.push("WARNING: $warning\n") }
     let reasons = known.clone()
     reasons.append_move(problems(ours, mpv))
-    if reasons.is_empty() {
-        for t in verdict(ours, dropped(mpv)) { s.push("${if t.met { "pass" } else { "FAIL" }}  ${t.name}\n") }
-    } else {
+    if !reasons.is_empty() {
         s.push("NOT VALID, so not judged against the targets:\n")
         for reason in reasons { s.push("  $reason\n") }
+        return s
+    }
+    if !warnings.is_empty() { s.push("That may have disturbed the results, so these verdicts are provisional:\n") }
+    let decoders = "the players used different decoders, ${ours.decoder} and ${mpv.decoder}"
+    let comparable = ours.decoder == mpv.decoder
+    if !comparable { s.push("Do not compare the columns: $decoders\n") }
+    let mark = if warnings.is_empty() { "" } else { " (provisional)" }
+    for t in verdict(ours, if comparable { .Some(dropped(mpv)) } else { .None }) {
+        match t.met {
+            .Some(met) => s.push("${if met { "pass" } else { "FAIL" }}  ${t.name}$mark\n")
+            .None => s.push("not judged  ${t.name}: $decoders\n")
+        }
     }
     s
 }
