@@ -39,7 +39,7 @@ extra_flags() {
         echo "-I$root/engine $root/engine/engine.c"
         host_flags
         pkg-config --cflags --libs mpv
-        for call in mpv_client_api_version eglGetProcAddress blood_linux_video_open blood_linux_video_publish; do
+        for call in mpv_client_api_version eglGetProcAddress pthread_create blood_linux_video_open blood_linux_video_publish; do
             echo "-Wl,--wrap=$call"
         done
         ;;

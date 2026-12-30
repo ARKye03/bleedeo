@@ -222,8 +222,8 @@ static void close_renderer(Renderer *r) {
 }
 
 // Draws and publishes the current picture. Answers false if there was no buffer for it, or its size is
-// out of date.
-static bool draw(Engine *e, Renderer *r) {
+// out of date. Sets `error` if OpenGL no longer works.
+static bool draw(Engine *e, Renderer *r, Message *error) {
     int32_t index = blood_linux_video_acquire(e->host, e->slot, r->gen);
     if (index < 0) return false;
     mpv_opengl_fbo target = {
@@ -236,6 +236,7 @@ static bool draw(Engine *e, Renderer *r) {
     GLsync fence = r->FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     GLenum done = r->ClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, GPU_LIMIT_NS);
     r->DeleteSync(fence);
+    if (done == GL_WAIT_FAILED) return fail(error, "OpenGL stopped drawing, perhaps because the GPU was reset");
     if (done != GL_ALREADY_SIGNALED && done != GL_CONDITION_SATISFIED) return false;
     return blood_linux_video_publish(e->host, e->slot, r->gen, index);
 }
@@ -283,11 +284,12 @@ static void draw_frames(Engine *e, Renderer *r, Message *error) {
             owed |= drawn;
         }
         if (updated && (mpv_render_context_update(r->mpv) & MPV_RENDER_UPDATE_FRAME)) owed = true;
-        if (owed && draw(e, r)) {
+        if (owed && draw(e, r, error)) {
             owed = false;
             drawn = true;
             swap_limit = now_ns() + PRESENT_LIMIT_NS;
         }
+        if (error->text[0]) return;
     }
 }
 
@@ -355,7 +357,10 @@ static bool start_rendering(Engine *e) {
     if (!open_textures(e, &e->next)) return fail(&last_error, "the window cannot share its video textures");
     e->w = e->next.w;
     e->h = e->next.h;
-    if (pthread_create(&e->thread, NULL, render_main, e) != 0) return fail(&last_error, "cannot start the render thread");
+    if (pthread_create(&e->thread, NULL, render_main, e) != 0) {
+        e->thread = 0; // glibc may have set it to a thread that is already gone
+        return fail(&last_error, "cannot start the render thread");
+    }
     pthread_mutex_lock(&e->mu);
     while (!e->started) pthread_cond_wait(&e->changed, &e->mu);
     last_error = e->error;

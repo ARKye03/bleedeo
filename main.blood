@@ -110,6 +110,8 @@ priv fn play(path: str) -> u8 needs { ui.WindowHost, Engine, std.sys.Stdio } {
         },
     ) {
         if player.engine == 0 {
+            // The runner would try to open the window again on every turn.
+            if r.has_open_error(ui.app.MAIN) { break }
             if !r.is_open(ui.app.MAIN) { continue }
             player.engine = Engine.open(r.window_handle(ui.app.MAIN), SLOT)
             if player.engine == 0 {

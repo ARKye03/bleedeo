@@ -1,4 +1,5 @@
 #include <EGL/egl.h>
+#include <errno.h>
 #include <poll.h>
 #include <mpv/client.h>
 #include <pthread.h>
@@ -16,13 +17,15 @@
 
 #define GL_EXTENSIONS 0x1F03
 #define GL_DEVICE_UUID_EXT 0x9597
+#define GL_WAIT_FAILED 0x911D
 
 static char clip[300], halves[300];
 
 // The engine's calls to these are redirected here by the linker, to fake what a machine lacks and to
 // see which size each frame was drawn at.
 static unsigned long fake_api_version;
-static bool hide_memory_fd, other_gpu;
+static bool hide_memory_fd, other_gpu, no_threads;
+static atomic_bool gl_broken;
 static struct {
     uint64_t gen;
     uint32_t w, h;
@@ -47,6 +50,19 @@ static void get_other_uuid(unsigned name, unsigned index, uint8_t *data) {
     if (name == GL_DEVICE_UUID_EXT) memset(data, 0xee, 16);
 }
 
+struct __GLsync;
+static unsigned (*real_client_wait_sync)(struct __GLsync *sync, unsigned flags, uint64_t timeout);
+static unsigned client_wait_sync(struct __GLsync *sync, unsigned flags, uint64_t timeout) {
+    return atomic_load(&gl_broken) ? GL_WAIT_FAILED : real_client_wait_sync(sync, flags, timeout);
+}
+
+int __real_pthread_create(pthread_t *, pthread_attr_t const *, void *(*)(void *), void *);
+int __wrap_pthread_create(pthread_t *thread, pthread_attr_t const *attr, void *(*run)(void *), void *data) {
+    if (!no_threads) return __real_pthread_create(thread, attr, run, data);
+    *thread = (pthread_t)0xdead0; // glibc also leaves a dangling id behind
+    return EAGAIN;
+}
+
 typedef void (*Proc)(void);
 Proc __real_eglGetProcAddress(char const *name);
 Proc __wrap_eglGetProcAddress(char const *name) {
@@ -54,6 +70,10 @@ Proc __wrap_eglGetProcAddress(char const *name) {
     if (hide_memory_fd && strcmp(name, "glGetStringi") == 0) {
         real_get_stringi = (uint8_t const *(*)(unsigned, unsigned))real;
         return (Proc)get_stringi;
+    }
+    if (strcmp(name, "glClientWaitSync") == 0) {
+        real_client_wait_sync = (unsigned (*)(struct __GLsync *, unsigned, uint64_t))real;
+        return (Proc)client_wait_sync;
     }
     if (other_gpu && strcmp(name, "glGetUnsignedBytei_vEXT") == 0) return (Proc)get_other_uuid;
     return real;
@@ -380,6 +400,17 @@ static void hardware_decoding_is_reported(void) {
     close_all(host, e);
 }
 
+static void broken_drawing_is_fatal(void) {
+    uint64_t host = open_host(), e = open_engine(host);
+    present_app_scene(host);
+    load(e, clip);
+    wait_published(host, 5);
+    atomic_store(&gl_broken, true);
+    CHECK(strstr(wait_for(host, e, "\"fatal\""), "\"error\":\"OpenGL"));
+    atomic_store(&gl_broken, false);
+    close_all(host, e);
+}
+
 static void check_open_fails(uint64_t host, char const *first, char const *second) {
     uint8_t small[] = "....";
     char why[400] = "";
@@ -408,6 +439,9 @@ static void unsupported_machines_get_a_reason(void) {
     other_gpu = true;
     check_open_fails(host, "different GPUs", "OpenGL");
     other_gpu = false;
+    no_threads = true;
+    check_open_fails(host, "render thread", "");
+    no_threads = false;
     char *wayland = strdup(getenv("WAYLAND_DISPLAY"));
     setenv("WAYLAND_DISPLAY", "nowhere", 1);
     check_open_fails(host, "Wayland", "");
@@ -442,6 +476,7 @@ int main(int argc, char **argv) {
     events_wake_the_fd_and_wait_for_a_big_enough_buffer();
     bad_commands_are_refused();
     hardware_decoding_is_reported();
+    broken_drawing_is_fatal();
     unsupported_machines_get_a_reason();
     return failures != 0;
 }

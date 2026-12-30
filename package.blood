@@ -11,7 +11,7 @@ Package {
         linux: Link {
             c_sources: ["engine/engine.c"]
             include_dirs: ["engine"]
-            c_flags: ["-std=gnu23"]
+            c_flags: ["-std=gnu2x"]
             libs: ["mpv", "EGL", "wayland-client"]
         }
     } }
