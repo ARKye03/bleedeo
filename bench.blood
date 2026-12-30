@@ -3,6 +3,7 @@ namespace bleedeo
 priv const JUMP: i64 = 600000
 priv const JUMPS: u64 = 20
 priv const SHORTEST_FILE: i64 = 660000
+priv const LOAD_LIMIT_S: i64 = 30
 
 /// What to measure.
 @derive(Eq, Show)
@@ -271,7 +272,8 @@ priv fn measure(mut r: ui.app.Runner<ui.app.Main, Msg>, how: How) -> Option<Numb
     let mark = sample()
     let sent_ns: i64 = 0
     // None until the window has gone quiet: drawing for the last message is not part of the rest.
-    let due: Option<i64> = .Some(mark.stats.now_ns + length_of(stage, how).ns)
+    let due: Option<i64> = .Some(mark.stats.now_ns + std.time.seconds(LOAD_LIMIT_S).ns)
+    let loaded = false
     let grow = how.fullscreen
     let heard = false
     let time_is_up = false
@@ -295,6 +297,12 @@ priv fn measure(mut r: ui.app.Runner<ui.app.Main, Msg>, how: How) -> Option<Numb
     ) {
         player.Player.Window.resize()
         if refresh(mut state) { return .None }
+        // Like measure.lua, warm up from when the file is open, however long that took.
+        if !loaded && state.dur_ms > 0 {
+            loaded = true
+            time_is_up = false
+            due = .Some(sample().stats.now_ns + length_of(.Warm, how).ns)
+        }
         if due is .None && !heard {
             mark = sample()
             due = .Some(mark.stats.now_ns + length_of(stage, how).ns)

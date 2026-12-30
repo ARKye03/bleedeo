@@ -295,7 +295,9 @@ static bool note_shown(Engine *e, UiVideoStats const *s) {
     int64_t now = now_ns();
     pthread_mutex_lock(&e->mu);
     if (e->unshown_since) {
-        int64_t unshown = now - e->unshown_since;
+        // Nobody may have looked since the present that ended the wait.
+        bool ended = all || s->presented != e->presented_before;
+        int64_t unshown = (ended ? (int64_t)s->last_present_ns : now) - e->unshown_since;
         if (unshown > e->longest_unshown_ns) e->longest_unshown_ns = unshown;
     }
     if (all) e->unshown_since = 0;

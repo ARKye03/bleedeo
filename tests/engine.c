@@ -386,6 +386,24 @@ static void playback_is_counted(void) {
     close_all(host, e);
 }
 
+static void a_late_present_ends_the_wait_for_it(void) {
+    uint64_t host = open_host(), e = open_engine(host);
+    present_app_scene(host);
+    CHECK(set(e, "pause", "yes") == 0);
+    load(e, clip);
+    wait_for(host, e, "\"playback-restart\"");
+    run_ui(host, 300);
+    stats(e);
+    uint64_t before = published(host);
+    CHECK(set(e, "video-zoom", "0.1") == 0);
+    for (uint64_t end = now_ms() + 5000; now_ms() < end && published(host) == before;) usleep(1000);
+    usleep(200 * 1000);
+    run_ui(host, 1000);
+    int64_t unshown = stats(e).unshown_ns;
+    CHECK(unshown > 100 * 1000000ll && unshown < 600 * 1000000ll);
+    close_all(host, e);
+}
+
 static int settled(char const *path, int most) {
     int count = entries(path);
     for (int i = 0; i < 100 && count > most; i++, count = entries(path)) usleep(10 * 1000);
@@ -626,6 +644,7 @@ int main(int argc, char **argv) {
     a_jump_ends_with_the_first_new_picture();
     a_jump_that_is_not_presented_has_no_end();
     playback_is_counted();
+    a_late_present_ends_the_wait_for_it();
     close_during_playback();
     missing_file();
     a_path_that_is_not_utf8_still_gives_valid_events();
