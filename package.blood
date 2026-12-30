@@ -1,0 +1,5 @@
+Package {
+    name: "bleedeo"
+    version: "0.1.0"
+    entry: "bleedeo.main"
+}
