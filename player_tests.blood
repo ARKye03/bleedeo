@@ -22,6 +22,10 @@ test "seek command is exact" {
     assert command_of(.SeekTo { ms: 1500, mode: .Exact }) == "[\"seek\",1.5,\"absolute+exact\"]"
 }
 
+test "seeking before the start goes to the start" {
+    assert command_of(.SeekTo { ms: -3000, mode: .Exact }) == "[\"seek\",0,\"absolute+exact\"]"
+}
+
 test "paths are data" {
     let path = "-a \"b\" 'c' \\d\n[e],\u{1b} é.mkv"
     let args = std.json.decode<Vec<str>>(command_of(.Load { path: path.clone() }))?
@@ -197,5 +201,15 @@ test "the fake obeys every other call" {
         for track in state.tracks { selected.push(track.selected) }
         assert selected == [false, false, true, false]
         assert state.paused && state.pos_ms == 960
+    }
+}
+
+test "the fake ignores a step of no frames" {
+    provide { FakePlayer } {
+        let state = State {}
+        Player.step(0)?
+        FakePlayer.Control.advance(0)
+        assert !Player.poll(mut state)?
+        assert state == State {}
     }
 }

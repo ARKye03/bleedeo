@@ -59,9 +59,10 @@ pub enum Error {
 pub service Player {
     fn load(path: str) fails { Error }
     fn set_paused(on: bool) fails { Error }
+    /// A negative `ms` goes to the start.
     fn seek_to(ms: i64, mode: SeekMode) fails { Error }
     fn seek_by(ms: i64, mode: SeekMode) fails { Error }
-    /// Moves by whole frames, backwards if negative, and pauses.
+    /// Moves by whole frames, backwards if negative, and pauses. 0 does nothing.
     fn step(frames: i64) fails { Error }
     /// In percent, kept within 0..=100.
     fn set_volume(percent: i64) fails { Error }
@@ -116,7 +117,8 @@ pub fn command_of(call: Call) -> str {
     let command: Vec<std.json.Value> = match call {
         .Load { path } => [text("loadfile"), text(path)]
         .SetPaused { on } => set("pause", .Bool { value: on })
-        .SeekTo { ms, mode } => seek(ms, mode, "absolute")
+        // mpv counts a negative position from the end.
+        .SeekTo { ms, mode } => seek(std.num.max(ms, 0), mode, "absolute")
         .SeekBy { ms, mode } => seek(ms, mode, "relative")
         // Playing is exact and quick for a few frames, but only goes forward.
         .Step { frames } => [text("frame-step"), .from_i64(frames), text(if frames > 0 { "play" } else { "seek" })]
