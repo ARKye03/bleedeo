@@ -35,6 +35,10 @@ extra_flags() {
         echo "-I$out $out/linux-dmabuf-protocol.c"
         host_flags
         ;;
+    pick)
+        echo "-g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -I$root/engine $root/engine/pick.c"
+        pkg-config --cflags --libs gio-2.0
+        ;;
     engine)
         echo "-I$root/engine $root/engine/engine.c"
         host_flags

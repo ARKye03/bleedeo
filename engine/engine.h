@@ -4,6 +4,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// Asks for a video with the desktop's file picker and waits for the answer. Copies its path, without a
+// terminator, and answers the length; 0 if cancelled, or -1 on failure.
+int32_t bleedeo_engine_pick(uint8_t *buf, size_t cap);
+
 // Answers 0 on failure; bleedeo_engine_last_error then says why.
 uint64_t bleedeo_engine_open(uint64_t host, uint32_t slot);
 // Copies as much of the message as fits, without a terminator, and answers its full length.

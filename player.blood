@@ -2,6 +2,7 @@ namespace bleedeo.player
 
 /// The C side, described in `engine/engine.h`. Use `Player` instead.
 pub extern service Engine {
+    fn pick(mut buf: [u8]) -> i32 = "bleedeo_engine_pick"
     fn open(host: u64, slot: u32) -> u64 = "bleedeo_engine_open"
     fn last_error(mut buf: [u8]) -> i32 = "bleedeo_engine_last_error"
     fn command(e: u64, json: [u8]) -> i32 = "bleedeo_engine_command"
@@ -219,6 +220,14 @@ priv fn number(s: str) -> Option<f64> {
 
 priv fn whole(s: str, scale: f64) -> Option<i64> {
     if number(s) is .Some(x) { .Some(std.f64.round(x * scale).to_i64()) } else { .None }
+}
+
+/// Asks the user for a video. None if they cancelled.
+pub fn pick_file() -> Option<str> needs { Engine } fails { Error } {
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    let len = Engine.pick(mut buf)
+    if len < 0 { fail .Engine { reason: "cannot open a file picker, so name a file: bleedeo <file>" } }
+    if len == 0 { .None } else { .Some(text_of(buf, len)) }
 }
 
 priv fn open_engine(window: u64, slot: u32) -> u64 needs { Engine } fails { Error } {

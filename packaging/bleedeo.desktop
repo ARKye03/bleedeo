@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Bleedeo
+GenericName=Video Player
+Comment=Keyboard-driven native video player
+Exec=bleedeo %f
+TryExec=bleedeo
+Icon=bleedeo
+Terminal=false
+Categories=AudioVideo;Video;Player;
+MimeType=video/mp4;video/x-m4v;video/x-matroska;video/webm;video/quicktime;video/mpeg;video/mp2t;video/ogg;video/x-ogm+ogg;video/x-theora+ogg;video/x-msvideo;video/vnd.avi;video/x-ms-wmv;video/x-ms-asf;video/x-flv;video/3gpp;video/3gpp2;video/dv;
+StartupWMClass=bleedeo

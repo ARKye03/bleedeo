@@ -2,7 +2,7 @@
 # Release build from this checkout; CI sets pkgver from the git tag.
 
 pkgname=bleedeo
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Keyboard-driven native video player for Wayland, built on libmpv"
 arch=('x86_64')
@@ -10,11 +10,13 @@ url="https://github.com/ARKye03/bleedeo"
 license=('MIT')
 depends=(
 	'glibc' 'gcc-libs'
-	'mpv' 'libglvnd' 'vulkan-icd-loader'
+	'mpv' 'glib2' 'libglvnd' 'vulkan-icd-loader'
 	'wayland' 'libxkbcommon' 'libxcb'
 	'harfbuzz' 'fontconfig' 'freetype2'
+	'hicolor-icon-theme'
 )
 makedepends=('git' 'cargo' 'clang' 'patchelf')
+optdepends=('xdg-desktop-portal: pick a file when started without one')
 options=('!lto' '!debug')
 _blood=0.0.28
 source=("https://github.com/anomalyco/blood/releases/download/v$_blood/blood-$_blood-linux-x86_64.tar.gz")
@@ -58,6 +60,8 @@ package() {
 	# Patched wgpu-native, kept apart from the system's.
 	install -Dm755 third_party/wgpu/lib/libwgpu_native.so "$pkgdir/usr/lib/bleedeo/libwgpu_native.so"
 	patchelf --set-rpath /usr/lib/bleedeo "$pkgdir/usr/bin/bleedeo"
+	install -Dm644 packaging/bleedeo.desktop "$pkgdir/usr/share/applications/bleedeo.desktop"
+	install -Dm644 assets/bleedeo.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/bleedeo.svg"
 	install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 	install -Dm644 third_party/wgpu/LICENSE.MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE.wgpu-native"
 	install -Dm644 "$srcdir/$_toolchain/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE.blood"

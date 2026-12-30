@@ -68,18 +68,21 @@ priv fn draw(mut v: ui.View<Msg>) {
     }
 }
 
-priv fn window(mut sh: ui.app.Shell<ui.app.Main, Msg>, path: str) {
-    sh.window(ui.app.MAIN, path, 1280.0, 720.0)
+/// ui makes the app id from the first title, and it has to match bleedeo.desktop.
+priv const APP_TITLE: str = "Bleedeo"
+
+priv fn window(mut sh: ui.app.Shell<ui.app.Main, Msg>, title: str) {
+    sh.window(ui.app.MAIN, title, 1280.0, 720.0)
     sh.on_close(.Quit)
 }
 
 /// Answers false if there is no window to play in.
-priv fn open_window(mut r: ui.app.Runner<ui.app.Main, Msg>, path: str) -> bool needs { ui.WindowHost, std.sys.Stdio } {
+priv fn open_window(mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost, std.sys.Stdio } {
     let state = player.State {}
     while r.next(
         mut state,
         { _s, mut sh =>
-            window(mut sh, path)
+            window(mut sh, APP_TITLE)
             sh.frame()
         },
         { _id, _s, mut v => draw(mut v) },
@@ -129,9 +132,21 @@ priv fn play(mut r: ui.app.Runner<ui.app.Main, Msg>, path: str) -> bool needs { 
 priv fn run(path: str) -> bool needs { ui.WindowHost, player.Engine, std.sys.Stdio } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
-    if !open_window(mut r, path) { return !r.has_open_error(ui.app.MAIN) }
+    if !open_window(mut r) { return !r.has_open_error(ui.app.MAIN) }
     try {
         provide { player.Player.Live(r.window_handle(ui.app.MAIN), SLOT) } { play(mut r, path)? }
+    } catch {
+        e => {
+            let _ = report(e)
+            false
+        }
+    }
+}
+
+/// Answers false if the user could not be asked for a file, or it did not play.
+priv fn pick_and_run() -> bool needs { ui.WindowHost, player.Engine, std.sys.Stdio } {
+    try {
+        if player.pick_file()? is .Some(path) { run(path) } else { true }
     } catch {
         e => {
             let _ = report(e)
@@ -147,8 +162,9 @@ pub fn main() -> u8 {
         if args.len() >= 3 && args[0] == "--report" {
             return if print_report(args[1], args[2], args.slice(3, args.len())) { 0 } else { 1 }
         }
+        if args.len() == 0 { return if pick_and_run() { 0 } else { 1 } }
         if args.len() != 1 {
-            std.sys.Stdio.eprintln("usage: bleedeo [--measure [--full] [--fullscreen]] <file>")
+            std.sys.Stdio.eprintln("usage: bleedeo [--measure [--full] [--fullscreen]] [file]")
             return 2
         }
         if run(args[0]) { 0 } else { 1 }

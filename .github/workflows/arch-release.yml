@@ -66,8 +66,8 @@ jobs:
           namcap packaging/arch/*.pkg.tar.zst || true
           pacman -U --noconfirm packaging/arch/*.pkg.tar.zst
           ! ldd /usr/bin/bleedeo | grep 'not found'
-          # No display here: without a file it prints its usage and exits 2.
-          code=0; bleedeo || code=$?
+          # No display here: with two files it prints its usage and exits 2.
+          code=0; bleedeo a b || code=$?
           [ "$code" -eq 2 ]
 
       - name: Publish release

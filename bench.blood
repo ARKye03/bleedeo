@@ -367,7 +367,7 @@ priv fn measure(mut r: ui.app.Runner<ui.app.Main, Msg>, how: How) -> Option<Numb
 priv fn run_measure(how: How) -> bool needs { ui.WindowHost, player.Engine, std.sys.Fs, std.sys.Stdio } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
-    if !open_window(mut r, how.path) { return false }
+    if !open_window(mut r) { return false }
     let numbers = try {
         provide { player.Player.Live(r.window_handle(ui.app.MAIN), SLOT) } { measure(mut r, how)? }
     } catch {
