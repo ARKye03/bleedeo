@@ -9,7 +9,7 @@ WGPU_COMMIT=6aed50955d934ac36049ba8d002034841633ae02 # v29.0.1.1
 BLOOD_URL=https://github.com/anomalyco/blood.git
 BLOOD_COMMIT=c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
 MIN_RUST_MINOR=87
-RECIPE=1 # bump when the build or staging steps below change what lands in the cache
+RECIPE=2 # bump when the build or staging steps below change what lands in the cache
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cache=$HOME/.cache/bleedeo
@@ -44,10 +44,18 @@ apply_patches() { # patch folder, checkout
     done
 }
 
+rust_minor() { # command printing the rustc version...
+    "$@" 2>/dev/null | sed -n 's/^rustc 1\.\([0-9]*\)\..*/\1/p'
+}
+
 pick_toolchain() {
-    command -v rustup >/dev/null || return 0
+    if ! command -v rustup >/dev/null; then
+        minor=$(rust_minor rustc --version)
+        [ "${minor:-0}" -lt "$MIN_RUST_MINOR" ] || echo system
+        return 0
+    fi
     rustup toolchain list | cut -d' ' -f1 | while read -r name; do
-        minor=$(rustup run "$name" rustc --version 2>/dev/null | sed -n 's/^rustc 1\.\([0-9]*\)\..*/\1/p')
+        minor=$(rust_minor rustup run "$name" rustc --version)
         if [ "${minor:-0}" -ge "$MIN_RUST_MINOR" ]; then
             echo "$name"
             break
@@ -59,7 +67,7 @@ build_wgpu() { # output folder
     # rustup would otherwise download the toolchain that wgpu-native asks for.
     export RUSTUP_AUTO_INSTALL=0
     toolchain=$(pick_toolchain)
-    [ -n "$toolchain" ] || die "needs an installed rustup toolchain, Rust 1.$MIN_RUST_MINOR or newer"
+    [ -n "$toolchain" ] || die "needs Rust 1.$MIN_RUST_MINOR or newer, from rustup or the system"
     src=$work/wgpu-native
     fetch "$WGPU_URL" "$WGPU_COMMIT" "$src"
     git -C "$src" checkout -q --detach FETCH_HEAD
@@ -74,6 +82,7 @@ build_wgpu() { # output folder
     mkdir -p "$1/include/webgpu" "$1/lib"
     cp "$src/ffi/webgpu-headers/webgpu.h" "$src/ffi/wgpu.h" "$1/include/webgpu/"
     cp "$work/target/release/libwgpu_native.so" "$1/lib/"
+    cp "$src/LICENSE.MIT" "$1/"
 }
 
 build_blood() { # output folder

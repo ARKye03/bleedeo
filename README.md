@@ -10,7 +10,7 @@ You need a Wayland session and:
 
 - Blood 0.0.28 and Clang 16 or newer
 - libmpv with client API 2.6 or newer
-- a rustup toolchain with Rust 1.87 or newer, to build the patched `wgpu-native`
+- Rust 1.87 or newer, to build the patched `wgpu-native`
 - the EGL and Wayland client development files
 
 ```sh

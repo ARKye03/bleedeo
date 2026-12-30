@@ -1,0 +1,65 @@
+# Maintainer: ARKye03 <rafa03-dev@proton.me>
+# Release build from this checkout; CI sets pkgver from the git tag.
+
+pkgname=bleedeo
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Keyboard-driven native video player for Wayland, built on libmpv"
+arch=('x86_64')
+url="https://github.com/ARKye03/bleedeo"
+license=('MIT')
+depends=(
+	'glibc' 'gcc-libs'
+	'mpv' 'libglvnd' 'vulkan-icd-loader'
+	'wayland' 'libxkbcommon' 'libxcb'
+	'harfbuzz' 'fontconfig' 'freetype2'
+)
+makedepends=('git' 'cargo' 'clang' 'patchelf')
+options=('!lto' '!debug')
+_blood=0.0.28
+source=("https://github.com/anomalyco/blood/releases/download/v$_blood/blood-$_blood-linux-x86_64.tar.gz")
+sha256sums=('6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b')
+noextract=("${source[0]##*/}")
+
+_root="$startdir/../.."
+_toolchain=.blood-toolchain
+
+_env() {
+	cd "$_root"
+	PATH="$srcdir/$_toolchain:$PATH"
+	. scripts/env.sh
+	# The default needs AVX2, which Arch's x86_64 does not promise.
+	export BLOOD_CPU=generic
+}
+
+prepare() {
+	# Blood scans the whole checkout, $srcdir included, except hidden folders.
+	rm -rf "$srcdir/$_toolchain"
+	mkdir "$srcdir/$_toolchain"
+	bsdtar -xf "$srcdir/${source[0]##*/}" -C "$srcdir/$_toolchain"
+	rm "$srcdir/${source[0]##*/}"
+	cd "$_root"
+	sh scripts/deps.sh
+}
+
+build() {
+	_env
+	blood build
+}
+
+check() {
+	_env
+	blood test bleedeo
+}
+
+package() {
+	cd "$_root"
+	install -Dm755 bleedeo "$pkgdir/usr/bin/bleedeo"
+	# Patched wgpu-native, kept apart from the system's.
+	install -Dm755 third_party/wgpu/lib/libwgpu_native.so "$pkgdir/usr/lib/bleedeo/libwgpu_native.so"
+	patchelf --set-rpath /usr/lib/bleedeo "$pkgdir/usr/bin/bleedeo"
+	install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+	install -Dm644 third_party/wgpu/LICENSE.MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE.wgpu-native"
+	install -Dm644 "$srcdir/$_toolchain/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE.blood"
+	install -Dm644 "$srcdir/$_toolchain/THIRD-PARTY-NOTICES.md" "$pkgdir/usr/share/licenses/$pkgname/NOTICES.blood.md"
+}
