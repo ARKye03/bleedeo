@@ -61,10 +61,14 @@ measure_bleedeo() {
 }
 
 # The engine draws with mpv's OpenGL renderer and these options, and neither player shows controls.
+# The app id and title are Bleedeo's, so that the desktop's window rules treat both alike: a rule for mpv
+# could open it on a hidden workspace.
 measure_mpv() {
     size=$(sed 's/.*"width":\([0-9]*\),"height":\([0-9]*\).*/\1x\2/' "$work/bleedeo.json")
+    app_id=$(printf %s "$file" | LC_ALL=C tr 'A-Z ' 'a-z-') # as blood's ui makes it from the title
     mpv --no-config --vo=gpu --gpu-api=opengl --gpu-context=wayland --hwdec=vaapi --keep-open=yes --mute=yes \
         --ytdl=no --osc=no --load-scripts=no --really-quiet --no-hidpi-window-scale --geometry="$size" \
+        --wayland-app-id="$app_id" --title="\$>$file" \
         --script=scripts/measure.lua --script-opts="measure-to=$work/mpv.json,measure-full=$full,measure-fullscreen=$fullscreen" \
         -- "$file" && [ -s "$work/mpv.json" ]
 }

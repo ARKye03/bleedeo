@@ -127,7 +127,8 @@ priv fn report_of(ours: Numbers, mpv: Numbers, known: Vec<str>) -> str {
     row(mut s, "redraws while paused", count_text(ours.redraws), count_text(mpv.redraws))
     row(mut s, "peak memory, not the GPU", "${ours.memory_mib} MiB", "${mpv.memory_mib} MiB")
     row(mut s, "CPU of other programs", cpu_text(ours.others_cpu), cpu_text(mpv.others_cpu))
-    s.push("\nBleedeo's jumps end when it presents the first new picture, mpv's when playback restarts, which is later.\n\n")
+    s.push("\nBleedeo's jumps end when it presents the first new picture, mpv's when playback restarts, which is later.\n")
+    s.push("Nothing here tells whether mpv's window was visible, so watch it.\n\n")
     let reasons = known.clone()
     reasons.append_move(problems(ours, mpv))
     if reasons.is_empty() {

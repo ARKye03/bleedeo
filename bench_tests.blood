@@ -77,6 +77,7 @@ test "the report has both players' numbers and a verdict per target" {
     assert lines.contains("redraws while paused     0           -")
     assert lines.contains("FAIL  no dropped pictures")
     assert lines.contains("pass  95% of long jumps within 100 ms")
+    assert lines.contains("Nothing here tells whether mpv's window was visible, so watch it.")
 }
 
 test "a run that is not valid is not judged" {
