@@ -2,4 +2,8 @@ Package {
     name: "bleedeo"
     version: "0.1.0"
     entry: "bleedeo.main"
+    deps: [
+        Dep { name: "ui", allow_ffi: true },
+        Dep { name: "ui.app", allow_ffi: true },
+    ]
 }

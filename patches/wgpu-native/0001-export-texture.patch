@@ -1,0 +1,323 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 3e218bb..946fe9f 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1171,6 +1171,7 @@ dependencies = [
+ name = "wgpu-native"
+ version = "0.0.0"
+ dependencies = [
++ "ash",
+  "bindgen",
+  "bitflags",
+  "log",
+diff --git a/Cargo.toml b/Cargo.toml
+index dde9a8c..8177a17 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -123,6 +123,7 @@ version = "1"
+ optional = true
+ 
+ [dependencies]
++ash = { version = "0.38", default-features = false }
+ raw-window-handle = "0.6.0"
+ paste = "1"
+ log = "0.4"
+diff --git a/ffi/wgpu.h b/ffi/wgpu.h
+index 4f7d4e0..10c4357 100644
+--- a/ffi/wgpu.h
++++ b/ffi/wgpu.h
+@@ -1544,6 +1544,15 @@ extern "C"
+ 
+     WGPUShaderModule wgpuDeviceCreateShaderModuleTrusted(WGPUDevice device, WGPUShaderModuleDescriptor const * descriptor, WGPUShaderRuntimeChecks runtimeChecks);
+ 
++    /**
++     * Creates a texture whose memory another graphics API can import as an `OPAQUE_FD`.
++     *
++     * Vulkan only. RGBA8Unorm with an RGBA8UnormSrgb view format, optimal tiling, a dedicated
++     * allocation, and TextureBinding usage. On success the caller owns `*out_fd`.
++     * Returns NULL on failure and leaves the out parameters untouched.
++     */
++    WGPUTexture wgpuDeviceCreateExportableTexture(WGPUDevice device, uint32_t width, uint32_t height, int *out_fd, uint64_t *out_size, uint8_t out_device_uuid[16]);
++
+ #ifdef __cplusplus
+ } // extern "C"
+ #endif
+diff --git a/src/conv.rs b/src/conv.rs
+index f7e51f9..5a79674 100644
+--- a/src/conv.rs
++++ b/src/conv.rs
+@@ -492,7 +492,7 @@ pub(crate) unsafe fn map_device_descriptor<'a>(
+                 None => base_limits,
+             },
+             // TODO(wgpu.h)
+-            memory_hints: Default::default(),
++            memory_hints: wgt::MemoryHints::MemoryUsage,
+             trace: Default::default(),
+             experimental_features: wgt::ExperimentalFeatures::disabled(),
+         },
+diff --git a/src/export_texture.rs b/src/export_texture.rs
+new file mode 100644
+index 0000000..8e5468f
+--- /dev/null
++++ b/src/export_texture.rs
+@@ -0,0 +1,247 @@
++use crate::{handle_error, native, TextureData, WGPUTextureImpl};
++use ash::{khr, prelude::VkResult, vk};
++use std::{
++    os::fd::{FromRawFd, IntoRawFd, OwnedFd},
++    sync::Arc,
++};
++
++const FORMAT: wgt::TextureFormat = wgt::TextureFormat::Rgba8Unorm;
++const HANDLE: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
++const USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
++    vk::ImageUsageFlags::SAMPLED.as_raw() | vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw(),
++);
++
++struct ExportedImage {
++    device: ash::Device,
++    image: vk::Image,
++    memory: vk::DeviceMemory,
++}
++
++impl Drop for ExportedImage {
++    fn drop(&mut self) {
++        unsafe {
++            self.device.destroy_image(self.image, None);
++            self.device.free_memory(self.memory, None);
++        }
++    }
++}
++
++struct Export {
++    image: ExportedImage,
++    fd: OwnedFd,
++    size: u64,
++    device_uuid: [u8; vk::UUID_SIZE],
++}
++
++unsafe fn is_exportable(
++    instance: &ash::Instance,
++    physical_device: vk::PhysicalDevice,
++    width: u32,
++    height: u32,
++) -> VkResult<bool> {
++    let mut external_info =
++        vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(HANDLE);
++    let info = vk::PhysicalDeviceImageFormatInfo2::default()
++        .format(vk::Format::R8G8B8A8_UNORM)
++        .ty(vk::ImageType::TYPE_2D)
++        .tiling(vk::ImageTiling::OPTIMAL)
++        .usage(USAGE)
++        .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
++        .push_next(&mut external_info);
++    let mut external = vk::ExternalImageFormatProperties::default();
++    let mut properties = vk::ImageFormatProperties2::default().push_next(&mut external);
++    instance.get_physical_device_image_format_properties2(
++        physical_device,
++        &info,
++        &mut properties,
++    )?;
++    let max = properties.image_format_properties.max_extent;
++    Ok(width <= max.width
++        && height <= max.height
++        && external
++            .external_memory_properties
++            .external_memory_features
++            .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE))
++}
++
++unsafe fn export_image(hal: &hal::vulkan::Device, width: u32, height: u32) -> VkResult<Export> {
++    let device = hal.raw_device();
++    let instance = hal.shared_instance().raw_instance();
++    let physical_device = hal.raw_physical_device();
++
++    if !hal
++        .enabled_device_extensions()
++        .contains(&khr::external_memory_fd::NAME)
++    {
++        return Err(vk::Result::ERROR_EXTENSION_NOT_PRESENT);
++    }
++    if !is_exportable(instance, physical_device, width, height)? {
++        return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
++    }
++
++    let mut external_info = vk::ExternalMemoryImageCreateInfo::default().handle_types(HANDLE);
++    let image_info = vk::ImageCreateInfo::default()
++        .image_type(vk::ImageType::TYPE_2D)
++        .format(vk::Format::R8G8B8A8_UNORM)
++        .extent(vk::Extent3D {
++            width,
++            height,
++            depth: 1,
++        })
++        .mip_levels(1)
++        .array_layers(1)
++        .samples(vk::SampleCountFlags::TYPE_1)
++        .tiling(vk::ImageTiling::OPTIMAL)
++        .usage(USAGE)
++        .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
++        .push_next(&mut external_info);
++    // Vulkan ignores null handles on destroy, so this can own the image before memory exists.
++    let mut exported = ExportedImage {
++        device: device.clone(),
++        image: device.create_image(&image_info, None)?,
++        memory: vk::DeviceMemory::null(),
++    };
++
++    let requirements = device.get_image_memory_requirements(exported.image);
++    let memory_type_index = instance
++        .get_physical_device_memory_properties(physical_device)
++        .memory_types_as_slice()
++        .iter()
++        .enumerate()
++        .position(|(i, ty)| {
++            requirements.memory_type_bits & (1 << i) != 0
++                && ty
++                    .property_flags
++                    .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
++        })
++        .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
++    let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().image(exported.image);
++    let mut export_info = vk::ExportMemoryAllocateInfo::default().handle_types(HANDLE);
++    let memory_info = vk::MemoryAllocateInfo::default()
++        .allocation_size(requirements.size)
++        .memory_type_index(memory_type_index as u32)
++        .push_next(&mut dedicated_info)
++        .push_next(&mut export_info);
++    exported.memory = device.allocate_memory(&memory_info, None)?;
++    device.bind_image_memory(exported.image, exported.memory, 0)?;
++
++    let fd = khr::external_memory_fd::Device::new(instance, device).get_memory_fd(
++        &vk::MemoryGetFdInfoKHR::default()
++            .memory(exported.memory)
++            .handle_type(HANDLE),
++    )?;
++
++    let mut id = vk::PhysicalDeviceIDProperties::default();
++    instance.get_physical_device_properties2(
++        physical_device,
++        &mut vk::PhysicalDeviceProperties2::default().push_next(&mut id),
++    );
++    Ok(Export {
++        image: exported,
++        fd: OwnedFd::from_raw_fd(fd),
++        size: requirements.size,
++        device_uuid: id.device_uuid,
++    })
++}
++
++#[no_mangle]
++pub unsafe extern "C" fn wgpuDeviceCreateExportableTexture(
++    device: native::WGPUDevice,
++    width: u32,
++    height: u32,
++    out_fd: *mut std::ffi::c_int,
++    out_size: *mut u64,
++    out_device_uuid: *mut u8,
++) -> native::WGPUTexture {
++    let device = device.as_ref().expect("invalid device");
++    let context = &device.context;
++    if width == 0 || height == 0 {
++        return std::ptr::null();
++    }
++
++    let size = wgt::Extent3d {
++        width,
++        height,
++        depth_or_array_layers: 1,
++    };
++    let view_formats = vec![wgt::TextureFormat::Rgba8UnormSrgb];
++
++    let (hal_texture, fd, memory_size, device_uuid) = {
++        let Some(hal) = context.device_as_hal::<hal::api::Vulkan>(device.id) else {
++            return std::ptr::null();
++        };
++        let export = match export_image(&hal, width, height) {
++            Ok(export) => export,
++            Err(error) => {
++                log::error!("wgpuDeviceCreateExportableTexture: {error}");
++                return std::ptr::null();
++            }
++        };
++        let desc = hal::TextureDescriptor {
++            label: None,
++            size,
++            mip_level_count: 1,
++            sample_count: 1,
++            dimension: wgt::TextureDimension::D2,
++            format: FORMAT,
++            usage: wgt::TextureUses::RESOURCE,
++            memory_flags: hal::MemoryFlags::empty(),
++            view_formats: view_formats.clone(),
++        };
++        // The drop callback owns the image and memory, so wgpu frees them on its error paths too.
++        let owner = export.image;
++        let texture = hal.texture_from_raw(
++            owner.image,
++            &desc,
++            Some(Box::new(move || drop(owner))),
++            hal::vulkan::TextureMemory::External,
++        );
++        (texture, export.fd, export.size, export.device_uuid)
++    };
++
++    let desc = wgt::TextureDescriptor {
++        label: None,
++        size,
++        mip_level_count: 1,
++        sample_count: 1,
++        dimension: wgt::TextureDimension::D2,
++        format: FORMAT,
++        usage: wgt::TextureUsages::TEXTURE_BINDING,
++        view_formats,
++    };
++    let (id, error) =
++        context.create_texture_from_hal(Box::new(hal_texture), device.id, &desc, None);
++    if let Some(cause) = error {
++        context.texture_drop(id);
++        handle_error(
++            &device.error_sink,
++            cause,
++            None,
++            "wgpuDeviceCreateExportableTexture",
++        );
++        return std::ptr::null();
++    }
++
++    *out_fd = fd.into_raw_fd();
++    *out_size = memory_size;
++    std::ptr::copy_nonoverlapping(device_uuid.as_ptr(), out_device_uuid, vk::UUID_SIZE);
++    Arc::into_raw(Arc::new(WGPUTextureImpl {
++        context: context.clone(),
++        id,
++        error_sink: device.error_sink.clone(),
++        surface_id: None,
++        has_surface_presented: Arc::default(),
++        data: TextureData {
++            usage: native::WGPUTextureUsage_TextureBinding,
++            dimension: native::WGPUTextureDimension_2D,
++            size: native::WGPUExtent3D {
++                width,
++                height,
++                depthOrArrayLayers: 1,
++            },
++            format: native::WGPUTextureFormat_RGBA8Unorm,
++            mip_level_count: 1,
++            sample_count: 1,
++        },
++    }))
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index ba92673..9095f3d 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -31,6 +31,8 @@ use wgc::{
+ use crate::conv::map_primitive_state;
+ 
+ pub mod conv;
++#[cfg(all(target_os = "linux", feature = "vulkan"))]
++mod export_texture;
+ pub mod logging;
+ pub mod unimplemented;
+ pub mod utils;

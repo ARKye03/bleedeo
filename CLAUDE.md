@@ -15,6 +15,9 @@ blood run
 blood build                # writes ./bleedeo (gitignored)
 ```
 
+- `sh scripts/deps.sh` first: builds the pinned, patched `wgpu-native` and `ui` into `third_party/` (gitignored). Change them through `patches/`, never in place.
+- `. scripts/env.sh` next: points `BLOOD_CC` at them. Then name this package (`blood check bleedeo`), or vendored packages run too.
+
 `blood` lives in `~/.blood/bin`. Builds need Clang 16+.
 
 ## Blood
