@@ -1,0 +1,711 @@
+diff --git a/pkg/ui/linux/shell_linux.c b/pkg/ui/linux/shell_linux.c
+index 2d96dc3..3a0bf08 100644
+--- a/pkg/ui/linux/shell_linux.c
++++ b/pkg/ui/linux/shell_linux.c
+@@ -1265,7 +1265,7 @@ static void drain_global_wake(void) {
+ // Wait on the display, wake pipe and this window's armed watches together. A zero
+ // host is a Wayland protocol-only wait: it must not consume a wake-only watch or global wake.
+ UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pollfd *display, int timeout) {
+-    struct pollfd fds[3 + UI_FD_WATCH_CAP];
++    struct pollfd fds[4 + UI_FD_WATCH_CAP];
+     uint64_t handles[UI_FD_WATCH_CAP];
+     fds[0] = display ? *display : (struct pollfd){ .fd = -1 };
+     fds[1] = (struct pollfd){ .fd = s->wake_fds[0], .events = POLLIN };
+@@ -1292,9 +1292,12 @@ UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pol
+             fds[n++] = (struct pollfd){ .fd = gw, .events = POLLIN };
+         }
+     }
++    nfds_t video_idx = n;
++    if (host && s->gpu) fds[n++] = (struct pollfd){ .fd = ui_gpu_video_fd(s->gpu), .events = POLLIN };
+ 
+     int ready = poll(fds, n, timeout);
+     if (host) {
++        s->app_woke = ready > 0 && ((fds[1].revents & POLLIN) || (g_idx != 0 && (fds[g_idx].revents & POLLIN)));
+         pthread_mutex_lock(&g_fd_mu);
+         s->fd_waiting = false;
+         for (nfds_t i = 2; ready > 0 && i < watch_end; i++) {
+@@ -1302,12 +1305,17 @@ UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pol
+             LinuxFdWatch *w = fd_watch_locked(handles[i - 2]);
+             if (!w || !w->armed) continue;
+             w->armed = false;
++            s->app_woke = true;
+             if (w->kind) w->pending_ns = mono_ns();
+         }
+         pthread_mutex_unlock(&g_fd_mu);
+     }
+     if (ready > 0 && (fds[1].revents & POLLIN)) drain_wake(s);
+     if (ready > 0 && g_idx != 0 && (fds[g_idx].revents & POLLIN)) drain_global_wake();
++    if (ready > 0 && video_idx < n && (fds[video_idx].revents & POLLIN)) {
++        eventfd_t frames;
++        (void)eventfd_read(fds[video_idx].fd, &frames);
++    }
+     if (display && ready >= 0) display->revents = fds[0].revents;
+     return ready;
+ }
+@@ -1444,7 +1452,7 @@ uint64_t blood_linux_post_event(uint64_t host, uint64_t kind, uint64_t mods, int
+     return ok ? 1u : 0u;
+ }
+ 
+-uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {
++static uint64_t poll_events(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {
+     BORROW_SHELL(s, host);
+     if (!s || !ev_buf || ev_cap == 0) return 0;
+     if (s->kind == UI_SURFACE_HEADLESS) {
+@@ -1902,6 +1910,22 @@ static void linux_lower_icons(
+     }
+ }
+ // Every slice is lent for this call only: ui_gpu_render copies them, and keeps no pointer.
++static bool keep_items(LinuxKeptItems *kept, const void *items, uint64_t count, size_t size) {
++    if (!items) count = 0uLL;
++    if (count > (uint64_t)(SIZE_MAX / size)) return false;
++    void *buf = linux_ensure_buf(kept->items, &kept->cap, (size_t)count, size);
++    if (count > 0uLL && !buf) return false;
++    kept->items = buf;
++    kept->count = count;
++    if (count > 0uLL) memcpy(buf, items, (size_t)count * size);
++    return true;
++}
++
++static void free_kept_scene(LinuxKeptScene *k) {
++    free(k->tris.items); free(k->icons.items); free(k->quads.items); free(k->runs.items);
++    free(k->text.items); free(k->strokes.items); free(k->images.items); free(k->clips.items);
++}
++
+ static uint64_t present_scene(
+     const TriInst *tris, uint64_t tri_count,
+     const IconRun *icons, uint64_t icon_count,
+@@ -1913,7 +1937,8 @@ static uint64_t present_scene(
+     const ImageInst *images, uint64_t image_count,
+     const ClipRect *clips, uint64_t clip_count,
+     uint64_t flags,
+-    uint64_t sidebar_w_milli
++    uint64_t sidebar_w_milli,
++    bool replay
+ ) {
+     BORROW_SHELL(s, host);
+     if (!s || !s->gpu || atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) return 0;
+@@ -1941,6 +1966,23 @@ static uint64_t present_scene(
+         if (active && !s->animating) s->next_tick_ns = mono_ns() + TICK_NS;
+         s->animating = active;
+     }
++    if (!replay && !offscreen_only) {
++        LinuxKeptScene *k = &s->kept;
++        k->valid = keep_items(&k->tris, tris, tri_count, sizeof(*tris))
++            && keep_items(&k->icons, icons, icon_count, sizeof(*icons))
++            && keep_items(&k->quads, quads, quad_count, sizeof(*quads))
++            && keep_items(&k->runs, runs, run_count, sizeof(*runs))
++            && keep_items(&k->text, text_bytes, text_len, sizeof(*text_bytes))
++            && keep_items(&k->strokes, strokes, stroke_count, sizeof(*strokes))
++            && keep_items(&k->images, images, image_count, sizeof(*images))
++            && keep_items(&k->clips, clips, clip_count, sizeof(*clips));
++        k->flags = flags;
++        k->sidebar_w_milli = sidebar_w_milli;
++        k->w_pt = s->w_pt;
++        k->h_pt = s->h_pt;
++        k->scale = effective_scale(s);
++        atomic_fetch_add_explicit(&s->app_scenes, 1uLL, memory_order_relaxed);
++    }
+     if (s->kind == UI_SURFACE_WAYLAND) {
+         // A resize that arrived during the wait is queued, and this scene is laid out for the old size.
+         uint32_t w = s->w_pt, h = s->h_pt;
+@@ -2007,6 +2049,79 @@ static uint64_t present_scene(
+     return us;
+ }
+ 
++// Shows a frame published since the last present by drawing the app's last scene again. Never waits
++// for the display: with a frame callback outstanding, its arrival wakes the poll that calls this.
++static void present_new_video(uint64_t host) {
++    BORROW_SHELL(s, host);
++    if (!s || !s->gpu || s->kind == UI_SURFACE_XCB || s->frame_cb || !ui_gpu_video_pending(s->gpu)) return;
++    if (s->kind == UI_SURFACE_WAYLAND && !ui_shell_core_is_visible(&s->core)) return;
++    const LinuxKeptScene *k = &s->kept;
++    // After a resize the app draws a new scene itself; its old one would flash up at the wrong size.
++    if (!k->valid || k->w_pt != s->w_pt || k->h_pt != s->h_pt || k->scale != effective_scale(s)) return;
++    (void)present_scene(k->tris.items, k->tris.count, k->icons.items, k->icons.count, host,
++                        k->quads.items, k->quads.count, k->runs.items, k->runs.count,
++                        k->text.items, k->text.count, k->strokes.items, k->strokes.count,
++                        k->images.items, k->images.count, k->clips.items, k->clips.count,
++                        k->flags, k->sidebar_w_milli, true);
++}
++
++// Whether a wait that ended without events was cut short only by the display or a video frame.
++static bool app_still_waits(uint64_t host) {
++    BORROW_SHELL(s, host);
++    if (!s || !s->gpu || ui_gpu_video_fd(s->gpu) < 0 || s->app_woke) return false;
++    if (atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) return false;
++    pthread_mutex_lock(&s->mu);
++    bool counts_polls = s->kind == UI_SURFACE_HEADLESS && s->max_frames > 0;
++    pthread_mutex_unlock(&s->mu);
++    return !counts_polls;
++}
++
++uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {
++    uint64_t deadline = mono_ns() + (wait_ms > 2000uLL ? 2000uLL : wait_ms) * 1000000uLL;
++    for (;;) {
++        present_new_video(host);
++        uint64_t n = poll_events(host, wait_ms, ev_buf, ev_cap);
++        uint64_t now = mono_ns();
++        if (n > 0uLL || now >= deadline || !ev_buf || ev_cap == 0uLL || !app_still_waits(host)) return n;
++        wait_ms = (uint64_t)ms_until(deadline, now);
++    }
++}
++
++uint64_t blood_linux_video_open(uint64_t host, uint32_t slot, uint32_t w, uint32_t h,
++                                int fds[UI_VIDEO_BUFFERS], uint64_t *size, uint8_t uuid[16]) {
++    BORROW_SHELL(s, host);
++    return s && s->gpu && fds && size && uuid ? ui_gpu_video_open(s->gpu, slot, w, h, fds, size, uuid) : 0uLL;
++}
++
++int32_t blood_linux_video_acquire(uint64_t host, uint32_t slot, uint64_t gen) {
++    BORROW_SHELL(s, host);
++    return s && s->gpu ? ui_gpu_video_acquire(s->gpu, slot, gen) : -1;
++}
++
++uint64_t blood_linux_video_publish(uint64_t host, uint32_t slot, uint64_t gen, int32_t index) {
++    BORROW_SHELL(s, host);
++    return s && s->gpu && ui_gpu_video_publish(s->gpu, slot, gen, index);
++}
++
++uint64_t blood_linux_video_close(uint64_t host, uint32_t slot) {
++    BORROW_SHELL(s, host);
++    return s && s->gpu && ui_gpu_video_close(s->gpu, slot);
++}
++
++uint64_t blood_linux_video_stats(uint64_t host, uint32_t slot, UiVideoStats *out) {
++    BORROW_SHELL(s, host);
++    if (!s || !s->gpu || !out || !ui_gpu_video_stats(s->gpu, slot, out)) return 0uLL;
++    out->app_scenes = atomic_load_explicit(&s->app_scenes, memory_order_relaxed);
++    return 1uLL;
++}
++
++uint64_t blood_linux_video_size(uint64_t host, uint32_t *w, uint32_t *h) {
++    BORROW_SHELL(s, host);
++    if (!s || !s->gpu || !w || !h) return 0uLL;
++    ui_gpu_pixel_size(s->gpu, w, h);
++    return 1uLL;
++}
++
+ uint64_t blood_linux_present(
+     uint64_t host,
+     const QuadInst *quads, uint64_t quad_count,
+@@ -2019,7 +2134,7 @@ uint64_t blood_linux_present(
+     uint64_t sidebar_w_milli
+ ) {
+     return present_scene(NULL, 0, NULL, 0, host, quads, quad_count, runs, run_count, text_bytes, text_len,
+-                         strokes, stroke_count, images, image_count, clips, clip_count, flags, sidebar_w_milli);
++                         strokes, stroke_count, images, image_count, clips, clip_count, flags, sidebar_w_milli, false);
+ }
+ 
+ // Shows or hides the window; returns 1 when a live windowed shell is in the requested state
+@@ -2151,6 +2266,7 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
+     free(s->icon_runs);
+     free(s->icon_text);
+     free(s->icon_clips);
++    free_kept_scene(&s->kept);
+ #if UI_LINUX_HAS_TEXT_INPUT
+     ui_ime_buf_free(&s->ime_preedit);
+     ui_ime_buf_free(&s->ti_preedit_pend);
+@@ -2507,7 +2623,7 @@ uint64_t blood_ui_present_frame(
+     // Full CAP_TRIS requires analytic edge antialiasing too.
+     return present_scene(tris, tri_count, icons, icon_count,
+         host, quads, quad_count, runs, run_count, text_bytes, text_len,
+-        strokes, stroke_count, images, image_count, clips, clip_count, flags, sidebar_w_milli
++        strokes, stroke_count, images, image_count, clips, clip_count, flags, sidebar_w_milli, false
+     );
+ }
+ 
+@@ -2883,6 +2999,26 @@ uint64_t blood_linux_close(uint64_t host) {
+ 
+ void blood_linux_wake_ui(void) {}
+ 
++uint64_t blood_linux_video_open(uint64_t host, uint32_t slot, uint32_t w, uint32_t h,
++                                int fds[UI_VIDEO_BUFFERS], uint64_t *size, uint8_t uuid[16]) {
++    (void)host; (void)slot; (void)w; (void)h; (void)fds; (void)size; (void)uuid;
++    errno = ENOSYS;
++    return 0;
++}
++int32_t blood_linux_video_acquire(uint64_t host, uint32_t slot, uint64_t gen) {
++    (void)host; (void)slot; (void)gen; return -1;
++}
++uint64_t blood_linux_video_publish(uint64_t host, uint32_t slot, uint64_t gen, int32_t index) {
++    (void)host; (void)slot; (void)gen; (void)index; return 0;
++}
++uint64_t blood_linux_video_close(uint64_t host, uint32_t slot) { (void)host; (void)slot; return 0; }
++uint64_t blood_linux_video_stats(uint64_t host, uint32_t slot, UiVideoStats *out) {
++    (void)host; (void)slot; (void)out; return 0;
++}
++uint64_t blood_linux_video_size(uint64_t host, uint32_t *w, uint32_t *h) {
++    (void)host; (void)w; (void)h; return 0;
++}
++
+ // Unified WindowHost ABI (blood_ui_*, headless build without Wayland/XCB headers).
+ uint64_t blood_ui_capabilities(void) { return 0uLL; }
+ uint64_t blood_ui_now_ns(void) { return 0uLL; }
+diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
+index d545224..65833b5 100644
+--- a/pkg/ui/linux/shell_linux.h
++++ b/pkg/ui/linux/shell_linux.h
+@@ -92,6 +92,21 @@ typedef struct LinuxPosts {
+     uint64_t  quit_pending_ns;
+ } LinuxPosts;
+ 
++typedef struct {
++    void    *items;
++    size_t   cap;
++    uint64_t count;
++} LinuxKeptItems;
++
++// The app's last scene, drawn again when only the video has changed.
++typedef struct {
++    LinuxKeptItems tris, icons, quads, runs, text, strokes, images, clips;
++    uint64_t       flags, sidebar_w_milli;
++    uint32_t       w_pt, h_pt; // the size it was laid out for
++    float          scale;
++    bool           valid;
++} LinuxKeptScene;
++
+ typedef struct LinuxShell {
+     UiSurfaceKind kind;
+     UiGpu        *gpu;
+@@ -282,6 +297,10 @@ typedef struct LinuxShell {
+     ClipRect *icon_clips;
+     size_t    icon_clips_cap;
+ 
++    LinuxKeptScene   kept;
++    _Atomic uint64_t app_scenes;
++    bool             app_woke; // the last wait ended for the app, not for the display or a video frame
++
+     // Headless telemetry: frames by kind, and GPU submit samples (microseconds).
+     uint32_t  paint_n, relayout_n, rebuild_n;
+     uint64_t  gpu_us[BENCH_MAX];
+diff --git a/pkg/ui/linux/ui_linux.h b/pkg/ui/linux/ui_linux.h
+index 6c3099f..7916698 100644
+--- a/pkg/ui/linux/ui_linux.h
++++ b/pkg/ui/linux/ui_linux.h
+@@ -132,6 +132,34 @@ uint64_t blood_linux_read_pixels(uint64_t host, uint8_t *dst, uint64_t dst_cap);
+ uint64_t blood_linux_display_at_pointer(uint64_t host, UiDisplayMetrics *out, uint64_t out_cap);
+ uint64_t blood_linux_window_display(uint64_t host, UiDisplayMetrics *out, uint64_t out_cap);
+ 
++// Shared video textures. A writer thread fills them through another graphics API and publishes
++// them; images naming UI_IMAGE_EXTERNAL | slot show the newest one, and a waiting blood_linux_poll
++// redraws the last scene for it. Every call answers 0 on failure unless noted.
++#define UI_VIDEO_BUFFERS 4
++typedef struct {
++    uint64_t published, presented;
++    uint64_t replaced;   // published, but a newer frame came before a present
++    uint64_t app_scenes; // scenes the app itself drew since the window opened
++    uint64_t last_present_ns;
++} UiVideoStats;
++// Answers a generation number and gives the caller one OPAQUE_FD per buffer (RGBA8, optimal tiling,
++// dedicated memory of *size bytes). Opening the open slot again starts a new generation; the last
++// frame of the old one stays up until the new one's first. One slot at a time. UI thread only.
++uint64_t blood_linux_video_open(uint64_t host, uint32_t slot, uint32_t w, uint32_t h,
++                                int fds[UI_VIDEO_BUFFERS], uint64_t *size, uint8_t uuid[16]);
++// The buffer to draw next, or -1 when there is none yet or gen is stale. Answers the same one until
++// it is published, so a generation has one writer. Any thread.
++int32_t  blood_linux_video_acquire(uint64_t host, uint32_t slot, uint64_t gen);
++// Makes the acquired buffer the newest frame. A new buffer holds uninitialized memory: draw all of it
++// and wait for that to finish on the GPU first. Any thread.
++uint64_t blood_linux_video_publish(uint64_t host, uint32_t slot, uint64_t gen, int32_t index);
++// UI thread only.
++uint64_t blood_linux_video_close(uint64_t host, uint32_t slot);
++// Counted since the slot was opened. Any thread.
++uint64_t blood_linux_video_stats(uint64_t host, uint32_t slot, UiVideoStats *out);
++// The window's size in pixels. UI thread only.
++uint64_t blood_linux_video_size(uint64_t host, uint32_t *w, uint32_t *h);
++
+ // TextRun.face slots 0..3 are the system sans at regular, medium, semibold and bold, 4 the system
+ // monospace, 5 light sans, 6 tabular-digits mono; from UI_FACE_USER on an app registers its own.
+ #define UI_FACE_MONO         4u
+@@ -265,6 +293,18 @@ void     ui_gpu_set_icon_run_prefix(UiGpu *g, uint32_t count);
+ bool     ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
+ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h);
+ void     ui_gpu_release_image(UiGpu *g, uint32_t image);
++void     ui_gpu_pixel_size(const UiGpu *g, uint32_t *w, uint32_t *h);
++// Behind the blood_linux_video_* calls of the same names.
++uint64_t ui_gpu_video_open(UiGpu *g, uint32_t slot, uint32_t w, uint32_t h,
++                           int fds[UI_VIDEO_BUFFERS], uint64_t *size, uint8_t uuid[16]);
++int32_t  ui_gpu_video_acquire(UiGpu *g, uint32_t slot, uint64_t gen);
++bool     ui_gpu_video_publish(UiGpu *g, uint32_t slot, uint64_t gen, int32_t index);
++bool     ui_gpu_video_close(UiGpu *g, uint32_t slot);
++bool     ui_gpu_video_stats(UiGpu *g, uint32_t slot, UiVideoStats *out); // all but app_scenes
++// An eventfd that publishing makes readable; -1 until a slot is opened.
++int      ui_gpu_video_fd(const UiGpu *g);
++// Whether a published frame has yet to be presented.
++bool     ui_gpu_video_pending(UiGpu *g);
+ // Headless only: the last frame as an 8-bit straight-alpha sRGB PNG.
+ UiText  *ui_gpu_text(UiGpu *g);
+ bool     ui_gpu_save_png(UiGpu *g, const char *path);
+diff --git a/pkg/ui/linux/wgpu_linux.c b/pkg/ui/linux/wgpu_linux.c
+index 414cadd..6afa7c3 100644
+--- a/pkg/ui/linux/wgpu_linux.c
++++ b/pkg/ui/linux/wgpu_linux.c
+@@ -34,7 +34,9 @@ UI_LINUX_DEP_LIB("wgpu_native");
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/eventfd.h>
+ #include <time.h>
++#include <unistd.h>
+ #include <webgpu/webgpu.h>
+ #include <webgpu/wgpu.h>
+ 
+@@ -61,6 +63,26 @@ typedef struct {
+     WGPUBindGroup   group;
+ } Image;
+ 
++// One set of shared video buffers. Indices are -1 when no buffer has that role.
++typedef struct {
++    atomic_uint refs;                    // the slot, and every submitted frame that may sample a buffer
++    atomic_uint reading[UI_VIDEO_BUFFERS]; // how many of those frames the GPU has not finished
++    uint64_t    id;
++    Image       bufs[UI_VIDEO_BUFFERS];
++    int32_t     shown, previous, waiting, drawing;
++} VideoGen;
++
++// Only the UI thread writes slot, gen and wake_fd, so it reads them without mu.
++typedef struct {
++    pthread_mutex_t mu;
++    int             wake_fd;
++    uint32_t        slot; // 0 while closed
++    uint64_t        last_id;
++    VideoGen       *gen;
++    bool            fresh; // the bound frame has not been presented yet
++    UiVideoStats    stats;
++} Video;
++
+ // Refcounted device-lost latch shared by UiGpu and async wait states (DeviceWait, MapWait) whose
+ // WGPUDevice or WGPUBuffer can outlive UiGpu and still hold a cloned ErrorSink. wgpu-native v29
+ // invokes deviceLostCallbackInfo 0..N times while any handle is live and never on normal drop, so
+@@ -121,6 +143,7 @@ struct UiGpu {
+     WGPUSampler         linear;
+     WGPUBindGroup       frame_bg;
+     Image               images[MAX_IMAGES + UI_MAX_EXTERNAL];
++    Video               video;
+     // Headless: the offscreen target every frame draws into and save_png reads.
+     WGPUTexture         target_tex;
+     WGPUTextureView     target_view;
+@@ -440,12 +463,17 @@ static bool probe_device_lost(UiGpu *g) {
+     return is_device_lost(g);
+ }
+ 
++void ui_gpu_pixel_size(const UiGpu *g, uint32_t *w, uint32_t *h) {
++    float fw = roundf((float)g->width_pt * g->scale), fh = roundf((float)g->height_pt * g->scale);
++    *w = !(fw >= 1.0f) ? 1u : (fw > (float)g->max_dim ? g->max_dim : (uint32_t)fw);
++    *h = !(fh >= 1.0f) ? 1u : (fh > (float)g->max_dim ? g->max_dim : (uint32_t)fh);
++}
++
+ // Sizes the swapchain (windowed) or the offscreen target (headless) to the window in pixels.
+ static bool configure_targets(UiGpu *g) {
+     if (is_device_lost(g)) return false;
+-    float fw = roundf((float)g->width_pt * g->scale), fh = roundf((float)g->height_pt * g->scale);
+-    uint32_t pw = !(fw >= 1.0f) ? 1u : (fw > (float)g->max_dim ? g->max_dim : (uint32_t)fw);
+-    uint32_t ph = !(fh >= 1.0f) ? 1u : (fh > (float)g->max_dim ? g->max_dim : (uint32_t)fh);
++    uint32_t pw, ph;
++    ui_gpu_pixel_size(g, &pw, &ph);
+     if (g->headless) {
+         if (g->target_tex && g->px_w == pw && g->px_h == ph) return true;
+         if (g->target_view) wgpuTextureViewRelease(g->target_view);
+@@ -768,6 +796,9 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
+     g->surface_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
+     g->view_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
+ 
++    g->video.wake_fd = -1;
++    pthread_mutex_init(&g->video.mu, NULL);
++
+     g->instance = acquire_instance();
+     if (!g->instance) { free(g); return NULL; }
+     if (!g->headless) {
+@@ -993,6 +1024,16 @@ static bool fill_texture(UiGpu *g, WGPUTexture tex, const uint8_t *rgba, uint32_
+     return ok;
+ }
+ 
++static WGPUBindGroup make_image_group(UiGpu *g, WGPUTextureView view) {
++    WGPUBindGroupEntry be[2];
++    memset(be, 0, sizeof(be));
++    be[0].binding = 0; be[0].textureView = view;
++    be[1].binding = 1; be[1].sampler = g->linear;
++    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
++    bgd.layout = g->image_bgl; bgd.entryCount = 2; bgd.entries = be;
++    return wgpuDeviceCreateBindGroup(g->device, &bgd);
++}
++
+ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h) {
+     if (!g || !g->device || is_device_lost(g) || !rgba || w == 0 || h == 0 || w > g->max_dim || h > g->max_dim) return 0;
+     if ((uint64_t)w * (uint64_t)h * 4u > len) return 0;
+@@ -1016,13 +1057,7 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
+     push_scopes(g);
+     Image im = { .tex = wgpuDeviceCreateTexture(g->device, &td) };
+     im.view = im.tex ? wgpuTextureCreateView(im.tex, NULL) : NULL;
+-    WGPUBindGroupEntry be[2];
+-    memset(be, 0, sizeof(be));
+-    be[0].binding = 0; be[0].textureView = im.view;
+-    be[1].binding = 1; be[1].sampler = g->linear;
+-    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+-    bgd.layout = g->image_bgl; bgd.entryCount = 2; bgd.entries = be;
+-    im.group = im.view ? wgpuDeviceCreateBindGroup(g->device, &bgd) : NULL;
++    im.group = im.view ? make_image_group(g, im.view) : NULL;
+     pop_scopes(g, &failed);
+     if (failed || !im.group || !fill_texture(g, im.tex, rgba, w, h)) { drop_image(&im); return 0; }
+     drop_image(&g->images[slot]);
+@@ -1035,6 +1070,202 @@ void ui_gpu_release_image(UiGpu *g, uint32_t image) {
+     if (g && slot != UINT32_MAX) drop_image(&g->images[slot]);
+ }
+ 
++static void video_gen_release(VideoGen *gen) {
++    if (atomic_fetch_sub_explicit(&gen->refs, 1u, memory_order_acq_rel) == 1u) free(gen);
++}
++
++// The image bound to the slot and wgpu itself keep whatever is still on screen or being read.
++static void video_gen_drop(VideoGen *gen) {
++    if (!gen) return;
++    for (uint32_t i = 0; i < UI_VIDEO_BUFFERS; i++) drop_image(&gen->bufs[i]);
++    video_gen_release(gen);
++}
++
++static void on_video_read(WGPUQueueWorkDoneStatus st, WGPUStringView msg, void *u1, void *u2) {
++    (void)st; (void)msg;
++    VideoGen *gen = (VideoGen *)u1;
++    atomic_fetch_sub_explicit(&gen->reading[(uintptr_t)u2], 1u, memory_order_release);
++    video_gen_release(gen);
++}
++
++// Called after each submit: the shown buffer may not be drawn into until the GPU is past it.
++static void video_note_submit(UiGpu *g) {
++    VideoGen *gen = g->video.gen;
++    if (!gen || gen->shown < 0) return;
++    atomic_fetch_add_explicit(&gen->refs, 1u, memory_order_relaxed);
++    atomic_fetch_add_explicit(&gen->reading[gen->shown], 1u, memory_order_relaxed);
++    WGPUQueueWorkDoneCallbackInfo done = WGPU_QUEUE_WORK_DONE_CALLBACK_INFO_INIT;
++    done.mode = WGPUCallbackMode_AllowSpontaneous;
++    done.callback = on_video_read;
++    done.userdata1 = gen;
++    done.userdata2 = (void *)(uintptr_t)gen->shown;
++    wgpuQueueOnSubmittedWorkDone(g->queue, done);
++}
++
++// Binds the newest published frame, if there is one the slot does not show yet.
++static void video_take_locked(UiGpu *g) {
++    Video *v = &g->video;
++    VideoGen *gen = v->gen;
++    if (!gen || gen->waiting < 0) return;
++    if (v->fresh) v->stats.replaced++;
++    else gen->previous = gen->shown;
++    gen->shown = gen->waiting;
++    gen->waiting = -1;
++    v->fresh = true;
++    Image next = gen->bufs[gen->shown];
++    wgpuTextureAddRef(next.tex);
++    wgpuTextureViewAddRef(next.view);
++    wgpuBindGroupAddRef(next.group);
++    Image *bound = &g->images[MAX_IMAGES + v->slot - 1u];
++    drop_image(bound);
++    *bound = next;
++}
++
++static void video_take(UiGpu *g) {
++    pthread_mutex_lock(&g->video.mu);
++    video_take_locked(g);
++    pthread_mutex_unlock(&g->video.mu);
++}
++
++static void video_presented(UiGpu *g) {
++    Video *v = &g->video;
++    pthread_mutex_lock(&v->mu);
++    if (v->fresh) {
++        v->fresh = false;
++        v->stats.presented++;
++        v->stats.last_present_ns = now_ns();
++    }
++    pthread_mutex_unlock(&v->mu);
++}
++
++uint64_t ui_gpu_video_open(UiGpu *g, uint32_t slot, uint32_t w, uint32_t h,
++                           int fds[UI_VIDEO_BUFFERS], uint64_t *size, uint8_t uuid[16]) {
++    Video *v = &g->video;
++    if (is_device_lost(g) || slot == 0 || slot > UI_MAX_EXTERNAL || (v->slot && v->slot != slot)) return 0;
++    if (w == 0 || h == 0 || w > g->max_dim || h > g->max_dim) return 0;
++    if (v->wake_fd < 0) v->wake_fd = eventfd(0u, EFD_NONBLOCK | EFD_CLOEXEC);
++    VideoGen *gen = v->wake_fd < 0 ? NULL : calloc(1, sizeof(*gen));
++    if (!gen) return 0;
++    atomic_init(&gen->refs, 1u);
++    for (uint32_t i = 0; i < UI_VIDEO_BUFFERS; i++) atomic_init(&gen->reading[i], 0u);
++    gen->shown = gen->previous = gen->waiting = gen->drawing = -1;
++
++    int made[UI_VIDEO_BUFFERS];
++    uint32_t n = 0;
++    bool failed = false;
++    push_scopes(g);
++    for (; n < UI_VIDEO_BUFFERS; n++) {
++        Image *im = &gen->bufs[n];
++        im->tex = wgpuDeviceCreateExportableTexture(g->device, w, h, &made[n], size, uuid);
++        if (!im->tex) break;
++        WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
++        vd.format = WGPUTextureFormat_RGBA8UnormSrgb;
++        im->view = wgpuTextureCreateView(im->tex, &vd);
++        im->group = im->view ? make_image_group(g, im->view) : NULL;
++        if (!im->group) failed = true;
++    }
++    pop_scopes(g, &failed);
++    if (failed || n < UI_VIDEO_BUFFERS) {
++        while (n > 0) close(made[--n]);
++        video_gen_drop(gen);
++        return 0;
++    }
++    memcpy(fds, made, sizeof(made));
++
++    pthread_mutex_lock(&v->mu);
++    // A frame still waiting would be lost with its generation.
++    video_take_locked(g);
++    VideoGen *old = v->gen;
++    uint64_t id = gen->id = ++v->last_id;
++    v->gen = gen;
++    v->slot = slot;
++    pthread_mutex_unlock(&v->mu);
++    video_gen_drop(old);
++    return id;
++}
++
++static VideoGen *video_gen_locked(const Video *v, uint32_t slot, uint64_t id) {
++    return v->gen && v->slot == slot && v->gen->id == id ? v->gen : NULL;
++}
++
++int32_t ui_gpu_video_acquire(UiGpu *g, uint32_t slot, uint64_t id) {
++    Video *v = &g->video;
++    for (bool polled = false;; polled = true) {
++        bool reading = false;
++        int32_t index = -1;
++        pthread_mutex_lock(&v->mu);
++        VideoGen *gen = video_gen_locked(v, slot, id);
++        if (gen) {
++            for (int32_t i = 0; gen->drawing < 0 && i < UI_VIDEO_BUFFERS; i++) {
++                if (i == gen->shown || i == gen->previous || i == gen->waiting) continue;
++                if (atomic_load_explicit(&gen->reading[i], memory_order_acquire) == 0u) gen->drawing = i;
++                else reading = true;
++            }
++            index = gen->drawing;
++        }
++        pthread_mutex_unlock(&v->mu);
++        if (index >= 0 || !reading || polled || is_device_lost(g)) return index;
++        // wgpu only learns that the GPU has finished a frame when it is polled.
++        wgpuDevicePoll(g->device, false, NULL);
++    }
++}
++
++bool ui_gpu_video_publish(UiGpu *g, uint32_t slot, uint64_t id, int32_t index) {
++    Video *v = &g->video;
++    pthread_mutex_lock(&v->mu);
++    VideoGen *gen = video_gen_locked(v, slot, id);
++    bool ok = gen && index >= 0 && index == gen->drawing;
++    bool wake = false;
++    if (ok) {
++        // With a frame already waiting, the UI thread has been told.
++        wake = gen->waiting < 0;
++        if (!wake) v->stats.replaced++;
++        gen->waiting = index;
++        gen->drawing = -1;
++        v->stats.published++;
++    }
++    int fd = v->wake_fd;
++    pthread_mutex_unlock(&v->mu);
++    if (wake) (void)eventfd_write(fd, 1u);
++    return ok;
++}
++
++bool ui_gpu_video_close(UiGpu *g, uint32_t slot) {
++    Video *v = &g->video;
++    if (slot == 0 || v->slot != slot) return false;
++    pthread_mutex_lock(&v->mu);
++    VideoGen *gen = v->gen;
++    v->gen = NULL;
++    v->slot = 0;
++    v->fresh = false;
++    v->stats = (UiVideoStats){ 0 };
++    pthread_mutex_unlock(&v->mu);
++    drop_image(&g->images[MAX_IMAGES + slot - 1u]);
++    video_gen_drop(gen);
++    return true;
++}
++
++bool ui_gpu_video_stats(UiGpu *g, uint32_t slot, UiVideoStats *out) {
++    Video *v = &g->video;
++    pthread_mutex_lock(&v->mu);
++    bool ok = slot != 0 && v->slot == slot;
++    if (ok) *out = v->stats;
++    pthread_mutex_unlock(&v->mu);
++    return ok;
++}
++
++int ui_gpu_video_fd(const UiGpu *g) {
++    return g->video.wake_fd;
++}
++
++bool ui_gpu_video_pending(UiGpu *g) {
++    Video *v = &g->video;
++    pthread_mutex_lock(&v->mu);
++    bool pending = v->fresh || (v->gen && v->gen->waiting >= 0);
++    pthread_mutex_unlock(&v->mu);
++    return pending;
++}
++
+ // Draws 'count' image instances from 'first', one draw per run of instances naming the same image;
+ // an instance whose image is not uploaded draws nothing.
+ static void draw_images(UiGpu *g, WGPURenderPassEncoder rp, uint32_t first, uint32_t count) {
+@@ -1286,6 +1517,7 @@ uint64_t ui_gpu_render_scene(
+     g->icon_run_prefix = 0u;
+     if (ic_prefix > run_count) ic_prefix = run_count;
+     if (!g->device || is_device_lost(g) || !configure_targets(g)) return 0;
++    video_take(g);
+     bool sidebar = isfinite(sidebar_w_pt) && sidebar_w_pt > 0.0f;
+     uint32_t img_need = images ? image_count : 0u;
+     reserve_frame(
+@@ -1562,6 +1794,7 @@ uint64_t ui_gpu_render_scene(
+         return 0;
+     }
+     wgpuQueueSubmit(g->queue, 1, &cb);
++    video_note_submit(g);
+     wgpuCommandBufferRelease(cb);
+     bool presented = true;
+     if (!g->headless) {
+@@ -1583,6 +1816,7 @@ uint64_t ui_gpu_render_scene(
+             }
+         }
+     }
++    if (presented) video_presented(g);
+     uint64_t t1 = now_ns();
+     if (!is_device_lost(g)) wgpuDevicePoll(g->device, g->headless, NULL);
+     return present_elapsed_us(presented, t0, t1);
+@@ -1992,6 +2226,9 @@ void ui_gpu_destroy(UiGpu *g) {
+     // The swapchain is the device's and the queue's: unconfigure it before either is released, or
+     // wgpu destroys a surface that still points at them.
+     if (g->surface && g->surface_configured) wgpuSurfaceUnconfigure(g->surface);
++    video_gen_drop(g->video.gen);
++    if (g->video.wake_fd >= 0) close(g->video.wake_fd);
++    pthread_mutex_destroy(&g->video.mu);
+     for (uint32_t i = 0; i < MAX_IMAGES + UI_MAX_EXTERNAL; i++) drop_image(&g->images[i]);
+ #if UI_LINUX_MEASURE_DIRECT_HB
+     ui_measure_forget_text(g->text);
+@@ -2088,6 +2325,23 @@ void ui_gpu_release_image(UiGpu *g, uint32_t image) {
+     (void)g; (void)image;
+ }
+ 
++void ui_gpu_pixel_size(const UiGpu *g, uint32_t *w, uint32_t *h) { (void)g; *w = *h = 0u; }
++uint64_t ui_gpu_video_open(UiGpu *g, uint32_t slot, uint32_t w, uint32_t h,
++                           int fds[UI_VIDEO_BUFFERS], uint64_t *size, uint8_t uuid[16]) {
++    (void)g; (void)slot; (void)w; (void)h; (void)fds; (void)size; (void)uuid;
++    errno = ENOSYS;
++    return 0;
++}
++int32_t ui_gpu_video_acquire(UiGpu *g, uint32_t slot, uint64_t gen) { (void)g; (void)slot; (void)gen; return -1; }
++bool ui_gpu_video_publish(UiGpu *g, uint32_t slot, uint64_t gen, int32_t index) {
++    (void)g; (void)slot; (void)gen; (void)index;
++    return false;
++}
++bool ui_gpu_video_close(UiGpu *g, uint32_t slot) { (void)g; (void)slot; return false; }
++bool ui_gpu_video_stats(UiGpu *g, uint32_t slot, UiVideoStats *out) { (void)g; (void)slot; (void)out; return false; }
++int ui_gpu_video_fd(const UiGpu *g) { (void)g; return -1; }
++bool ui_gpu_video_pending(UiGpu *g) { (void)g; return false; }
++
+ void ui_gpu_set_icon_run_prefix(UiGpu *g, uint32_t count) {
+     (void)g; (void)count;
+ }
