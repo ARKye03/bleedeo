@@ -57,13 +57,14 @@ index f7e51f9..5a79674 100644
          },
 diff --git a/src/export_texture.rs b/src/export_texture.rs
 new file mode 100644
-index 0000000..8e5468f
+index 0000000..b843a0c
 --- /dev/null
 +++ b/src/export_texture.rs
-@@ -0,0 +1,247 @@
-+use crate::{handle_error, native, TextureData, WGPUTextureImpl};
+@@ -0,0 +1,299 @@
++use crate::{handle_error, native, Context, TextureData, WGPUDeviceImpl, WGPUTextureImpl};
 +use ash::{khr, prelude::VkResult, vk};
 +use std::{
++    error::Error,
 +    os::fd::{FromRawFd, IntoRawFd, OwnedFd},
 +    sync::Arc,
 +};
@@ -207,6 +208,52 @@ index 0000000..8e5468f
 +    })
 +}
 +
++/// wgpu treats a new texture as junk, so its first use would discard anything drawn by the importer.
++/// Moving it to the sampled state before the memory is shared keeps later contents.
++fn initialize_layout(
++    context: &Context,
++    device: &WGPUDeviceImpl,
++    texture: wgc::id::TextureId,
++) -> Result<(), Box<dyn Error>> {
++    let (encoder, error) = context.device_create_command_encoder(
++        device.id,
++        &wgt::CommandEncoderDescriptor::default(),
++        None,
++    );
++    if let Some(error) = error {
++        context.command_encoder_drop(encoder);
++        return Err(error.into());
++    }
++    let recorded = context.command_encoder_transition_resources(
++        encoder,
++        std::iter::empty(),
++        std::iter::once(wgt::TextureTransition {
++            texture,
++            selector: None,
++            state: wgt::TextureUses::RESOURCE,
++        }),
++    );
++    let (commands, error) =
++        context.command_encoder_finish(encoder, &wgt::CommandBufferDescriptor::default(), None);
++    let submitted: Result<_, Box<dyn Error>> = match (recorded, error) {
++        (Err(error), _) => Err(error.into()),
++        (_, Some((_, error))) => Err(error.into()),
++        _ => context
++            .queue_submit(device.queue.id, &[commands])
++            .map_err(|(_, error)| error.into()),
++    };
++    context.command_buffer_drop(commands);
++    context.command_encoder_drop(encoder);
++    context.device_poll(
++        device.id,
++        wgt::PollType::Wait {
++            submission_index: Some(submitted?),
++            timeout: None,
++        },
++    )?;
++    Ok(())
++}
++
 +#[no_mangle]
 +pub unsafe extern "C" fn wgpuDeviceCreateExportableTexture(
 +    device: native::WGPUDevice,
@@ -282,6 +329,11 @@ index 0000000..8e5468f
 +            None,
 +            "wgpuDeviceCreateExportableTexture",
 +        );
++        return std::ptr::null();
++    }
++    if let Err(error) = initialize_layout(context, device, id) {
++        log::error!("wgpuDeviceCreateExportableTexture: {error}");
++        context.texture_drop(id);
 +        return std::ptr::null();
 +    }
 +

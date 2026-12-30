@@ -1,6 +1,8 @@
 #!/bin/sh
 # Builds the pinned, patched dependencies in ~/.cache/bleedeo and stages them in third_party/.
 set -eu
+# Git hooks and `rebase --exec` export GIT_DIR, which would aim the git commands below at this repo.
+unset $(git rev-parse --local-env-vars)
 
 WGPU_URL=https://github.com/gfx-rs/wgpu-native.git
 WGPU_COMMIT=6aed50955d934ac36049ba8d002034841633ae02 # v29.0.1.1
