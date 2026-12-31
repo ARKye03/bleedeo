@@ -25,7 +25,11 @@ blood build
 | Key | Action |
 |---|---|
 | Space | Pause or resume, or replay at the end |
-| Left / Right | Jump 10 minutes back or forward |
+| Left / Right | Jump 5 seconds back or forward |
+| Ctrl + Left / Right | Jump 30 seconds |
+| Shift + Left / Right | Jump 1 minute, to the nearest keyframe |
+| Up / Down | Volume up or down by 5% |
+| M | Mute or unmute |
 | F | Toggle fullscreen |
 | Esc | Quit |
 

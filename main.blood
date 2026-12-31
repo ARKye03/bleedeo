@@ -4,29 +4,47 @@ namespace bleedeo
 priv const SLOT: u32 = 1
 
 @derive(Copy, Eq, Show)
-priv enum Msg { TogglePause, Back, Forward, ToggleFullscreen, Quit, Wake, Next }
+priv enum Msg { TogglePause, Jump { ms: i64 }, Volume { by: i64 }, ToggleMute, ToggleFullscreen, Quit, Wake, Next }
 
-/// What `msg` asks of the player. `state` shows the result at once, without waiting for the player.
-priv fn control(msg: Msg, mut state: player.State) needs { player.Player } fails { player.Error } {
+priv struct Session {
+    player: player.State = player.State {}
+    /// The volume asked for last, until the player confirms it.
+    volume_goal: Option<i64> = .None
+}
+
+/// What `msg` asks of the player. `s` shows the result at once, without waiting for the player.
+priv fn control(msg: Msg, mut s: Session) needs { player.Player } fails { player.Error } {
     match msg {
-        .TogglePause if state.ended => {
+        .TogglePause if s.player.ended => {
             player.Player.seek_to(0, .Exact)?
-            state.ended = false
-            state.pos_ms = 0
-            if state.paused {
+            s.player.ended = false
+            s.player.pos_ms = 0
+            if s.player.paused {
                 player.Player.set_paused(false)?
-                state.paused = false
+                s.player.paused = false
             }
         }
         .TogglePause => {
-            player.Player.set_paused(!state.paused)?
-            state.paused = !state.paused
+            player.Player.set_paused(!s.player.paused)?
+            s.player.paused = !s.player.paused
         }
-        .Back => {
-            player.Player.seek_by(-600000, .Keyframe)?
-            state.ended = false
+        .Jump { ms } => {
+            player.Player.seek_by(ms, if ms.abs() < 60000 { .Exact } else { .Keyframe })?
+            if ms < 0 { s.player.ended = false }
         }
-        .Forward => player.Player.seek_by(600000, .Keyframe)?
+        .Volume { by } => {
+            let goal = std.num.clamp((s.volume_goal ?? s.player.volume) + by, 0, 100)
+            player.Player.set_volume(goal)?
+            s.volume_goal = .Some(goal)
+            if s.player.muted {
+                player.Player.set_muted(false)?
+                s.player.muted = false
+            }
+        }
+        .ToggleMute => {
+            player.Player.set_muted(!s.player.muted)?
+            s.player.muted = !s.player.muted
+        }
         _ => {}
     }
 }
@@ -44,33 +62,43 @@ priv fn report(e: player.Error) -> bool needs { std.sys.Stdio } {
     true
 }
 
-/// Brings `state` up to date, and answers whether the player has to stop.
-priv fn refresh(mut state: player.State) -> bool needs { player.Player, std.sys.Stdio } {
-    let hardware = state.hwdec != "no"
+/// Brings `s` up to date, and answers whether the player has to stop.
+priv fn refresh(mut s: Session) -> bool needs { player.Player, std.sys.Stdio } {
+    let hardware = s.player.hwdec != "no"
     let stop = false
-    while (try player.Player.poll(mut state)) is .Err(e) {
-        if report(e) { stop = true }
+    while (try player.Player.poll(mut s.player)) is .Err(e) {
+        if report(e) { stop = true } else { s.volume_goal = .None }
     }
-    if hardware && state.hwdec == "no" {
+    if s.volume_goal == .Some(s.player.volume) { s.volume_goal = .None }
+    if hardware && s.player.hwdec == "no" {
         std.sys.Stdio.eprintln("bleedeo: no hardware decoding for this video, so it plays in software")
     }
     stop
 }
 
 /// Carries out `msg`, and answers whether the player has to stop.
-priv fn handle(msg: Msg, mut state: player.State) -> bool needs { player.Player, std.sys.Stdio } {
-    // News from before this toggle would otherwise undo it in `state`, and the next toggle would repeat it.
-    let stop = msg == .TogglePause && refresh(mut state)
-    if (try control(msg, mut state)) is .Err(e) {
-        if report(e) { stop = true }
+priv fn handle(msg: Msg, mut s: Session) -> bool needs { player.Player, std.sys.Stdio } {
+    // News from before this key would otherwise undo it in `s`, and the next press would repeat it.
+    let stop = msg is .TogglePause | .ToggleMute | .Volume { .. } && refresh(mut s)
+    if (try control(msg, mut s)) is .Err(e) {
+        if report(e) { stop = true } else { s.volume_goal = .None }
     }
     stop
 }
 
 priv fn draw(mut v: ui.View<Msg>) {
     v.key(.Space, ui.Mods {}, .TogglePause)
-    v.key(.Left, ui.Mods {}, .Back)
-    v.key(.Right, ui.Mods {}, .Forward)
+    let ctrl = ui.Mods { cmd: true }
+    let shift = ui.Mods { shift: true }
+    v.key(.Left, ui.Mods {}, .Jump { ms: -5000 })
+    v.key(.Right, ui.Mods {}, .Jump { ms: 5000 })
+    v.key(.Left, ctrl, .Jump { ms: -30000 })
+    v.key(.Right, ctrl, .Jump { ms: 30000 })
+    v.key(.Left, shift, .Jump { ms: -60000 })
+    v.key(.Right, shift, .Jump { ms: 60000 })
+    v.key(.Up, ui.Mods {}, .Volume { by: 5 })
+    v.key(.Down, ui.Mods {}, .Volume { by: -5 })
+    v.key(.Char { ch: 109 }, ui.Mods {}, .ToggleMute)
     v.key(.Char { ch: 102 }, ui.Mods {}, .ToggleFullscreen)
     v.key(.Escape, ui.Mods {}, .Quit)
     let size = ui.Size { w: v.width(), h: v.height() }
@@ -111,10 +139,10 @@ priv fn open_window(mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.W
 /// Answers whether playback ended without a problem.
 priv fn play(mut r: ui.app.Runner<ui.app.Main, Msg>, path: str) -> bool needs { ui.WindowHost, player.Player, player.Player.Window, std.sys.Stdio } fails { player.Error } {
     let ok = true
-    let state = player.State {}
+    let s = Session {}
     player.Player.load(path)?
     while r.next(
-        mut state,
+        mut s,
         { _s, mut sh =>
             window(mut sh, path)
             sh.fd(player.Player.Window.event_fd(), .Wake)
@@ -133,7 +161,7 @@ priv fn play(mut r: ui.app.Runner<ui.app.Main, Msg>, path: str) -> bool needs { 
         },
     ) {
         player.Player.Window.resize()
-        if refresh(mut state) {
+        if refresh(mut s) {
             ok = false
             r.request_quit()
         }
@@ -191,15 +219,26 @@ test "each key does its job" {
     let shell = ui.Window.headless(.Dark)
     let pressed = Pressed {}
     let _ = scene.step_with(pressed, mut shell, ui.OutlineText {}, { _p, mut v => draw(mut v) })
-    let keys: Vec<(ui.KeyIn, Msg)> = [
-        (.Space, .TogglePause),
-        (.Left, .Back),
-        (.Right, .Forward),
-        (.Char { ch: 102 }, .ToggleFullscreen),
-        (.Escape, .Quit),
+    let none = ui.Mods {}
+    let ctrl = ui.Mods { cmd: true }
+    let shift = ui.Mods { shift: true }
+    let keys: Vec<(ui.KeyIn, ui.Mods, Msg)> = [
+        (.Space, none, .TogglePause),
+        (.Left, none, .Jump { ms: -5000 }),
+        (.Right, none, .Jump { ms: 5000 }),
+        (.Left, ctrl, .Jump { ms: -30000 }),
+        (.Right, ctrl, .Jump { ms: 30000 }),
+        (.Left, shift, .Jump { ms: -60000 }),
+        (.Right, shift, .Jump { ms: 60000 }),
+        (.Up, none, .Volume { by: 5 }),
+        (.Down, none, .Volume { by: -5 }),
+        (.Char { ch: 109 }, none, .ToggleMute),
+        (.Char { ch: 102 }, none, .ToggleFullscreen),
+        (.Escape, none, .Quit),
     ]
-    for (key, want) in keys {
-        scene.input_with(mut pressed, .Key { key }, { _p, mut v => draw(mut v) }, { mut p, move msg, move cmds =>
+    for (key, mods, want) in keys {
+        pressed.last = .Wake
+        scene.input_with(mut pressed, .Key { key, mods }, { _p, mut v => draw(mut v) }, { mut p, move msg, move cmds =>
             p.last = msg
             cmds
         })
@@ -209,89 +248,170 @@ test "each key does its job" {
 
 test "playback keys control the player" {
     provide { player.FakePlayer } {
-        let state = player.State {}
-        for msg in [Msg.TogglePause, .TogglePause, .Back, .Forward, .ToggleFullscreen, .Quit, .Wake] { control(msg, mut state)? }
+        let s = Session {}
+        for msg in [Msg.TogglePause, .TogglePause, .ToggleMute, .ToggleMute, .ToggleFullscreen, .Quit, .Wake] { control(msg, mut s)? }
+        for ms in [-5000i64, 5000, -30000, 30000, -60000, 60000] { control(.Jump { ms }, mut s)? }
         assert player.FakePlayer.Control.calls() == [
             .SetPaused { on: true },
             .SetPaused { on: false },
-            .SeekBy { ms: -600000, mode: .Keyframe },
-            .SeekBy { ms: 600000, mode: .Keyframe },
+            .SetMuted { on: true },
+            .SetMuted { on: false },
+            .SeekBy { ms: -5000, mode: .Exact },
+            .SeekBy { ms: 5000, mode: .Exact },
+            .SeekBy { ms: -30000, mode: .Exact },
+            .SeekBy { ms: 30000, mode: .Exact },
+            .SeekBy { ms: -60000, mode: .Keyframe },
+            .SeekBy { ms: 60000, mode: .Keyframe },
         ]
+    }
+}
+
+/// The calls that one press of a volume key makes.
+priv fn calls_for(by: i64, volume: i64, muted: bool) -> Vec<player.Call> {
+    provide { player.FakePlayer, std.sys.Stdio.Capture } {
+        let s = Session { player: player.State { volume, muted } }
+        assert !handle(.Volume { by }, mut s)
+        assert !s.player.muted
+        player.FakePlayer.Control.calls()
+    }
+}
+
+test "the volume stays within its limits" {
+    assert calls_for(5, 98, false) == [.SetVolume { percent: 100 }]
+    assert calls_for(-5, 3, false) == [.SetVolume { percent: 0 }]
+}
+
+test "volume keys end the mute" {
+    assert calls_for(5, 50, true) == [.SetVolume { percent: 55 }, .SetMuted { on: false }]
+}
+
+priv fn last_call() -> player.Call needs { player.FakePlayer.Control } {
+    let calls = player.FakePlayer.Control.calls()
+    calls[calls.len() - 1].clone()
+}
+
+test "quick volume presses all count" {
+    provide { player.FakePlayer, std.sys.Stdio.Capture } {
+        let s = Session { player: player.State { volume: 50 } }
+        assert !handle(.Volume { by: 5 }, mut s)
+        assert !handle(.Volume { by: 5 }, mut s)
+        player.FakePlayer.Control.emit_property("volume", "55")
+        assert !refresh(mut s)
+        assert !handle(.Volume { by: 5 }, mut s)
+        assert last_call() == .SetVolume { percent: 65 }
+        advance(mut s, 0)
+        assert s.player.volume == 65 && s.volume_goal is .None
+    }
+}
+
+test "a refused volume change is forgotten" {
+    provide { player.FakePlayer, std.sys.Stdio.Capture } {
+        let s = Session { player: player.State { volume: 50 } }
+        assert !handle(.Volume { by: 5 }, mut s)
+        player.FakePlayer.Control.emit("{\"event\":\"command-failed\",\"error\":\"why\"}")
+        assert !refresh(mut s)
+        assert !handle(.Volume { by: 5 }, mut s)
+        assert last_call() == .SetVolume { percent: 55 }
+        provide { RefusingPlayer } { assert !handle(.Volume { by: 5 }, mut s) }
+        assert !handle(.Volume { by: -5 }, mut s)
+        assert last_call() == .SetVolume { percent: 45 }
+    }
+}
+
+test "a quick second mute press unmutes" {
+    provide { player.FakePlayer, std.sys.Stdio.Capture } {
+        let s = Session {}
+        for _ in 0..3 {
+            assert !handle(.ToggleMute, mut s)
+            player.FakePlayer.Control.advance(0)
+        }
+        assert player.FakePlayer.Control.calls() == [.SetMuted { on: true }, .SetMuted { on: false }, .SetMuted { on: true }]
     }
 }
 
 test "quick toggles alternate" {
     provide { player.FakePlayer, std.sys.Stdio.Capture } {
-        let state = player.State {}
+        let s = Session {}
         for _ in 0..3 {
-            assert !handle(.TogglePause, mut state)
-            assert !refresh(mut state)
+            assert !handle(.TogglePause, mut s)
+            assert !refresh(mut s)
             player.FakePlayer.Control.advance(0)
         }
         assert player.FakePlayer.Control.calls() == [.SetPaused { on: true }, .SetPaused { on: false }, .SetPaused { on: true }]
     }
 }
 
-/// Carries out the calls so far, plays on for `ms`, and brings `state` up to date.
-priv fn advance(mut state: player.State, ms: i64) needs { player.Player, player.FakePlayer.Control, std.sys.Stdio } {
+/// Carries out the calls so far, plays on for `ms`, and brings `s` up to date.
+priv fn advance(mut s: Session, ms: i64) needs { player.Player, player.FakePlayer.Control, std.sys.Stdio } {
     player.FakePlayer.Control.advance(ms)
-    assert !refresh(mut state)
+    assert !refresh(mut s)
 }
 
 test "the end can be left again" {
     provide { player.FakePlayer, std.sys.Stdio.Capture } {
-        let state = player.State {}
+        let s = Session {}
         player.FakePlayer.Control.emit_property("duration", "699.0")
         player.Player.seek_by(1200000, .Keyframe)?
-        advance(mut state, 0)
-        assert state.ended && !state.paused && state.pos_ms == 699000
+        advance(mut s, 0)
+        assert s.player.ended && !s.player.paused && s.player.pos_ms == 699000
 
-        assert !handle(.TogglePause, mut state)
-        assert !state.ended && !state.paused && state.pos_ms == 0
+        assert !handle(.TogglePause, mut s)
+        assert !s.player.ended && !s.player.paused && s.player.pos_ms == 0
         let calls = player.FakePlayer.Control.calls()
         assert calls[calls.len() - 1] == .SeekTo { ms: 0, mode: .Exact }
-        advance(mut state, 0)
-        assert !state.ended && !state.paused && state.pos_ms == 0
+        advance(mut s, 0)
+        assert !s.player.ended && !s.player.paused && s.player.pos_ms == 0
 
         player.Player.seek_by(1200000, .Keyframe)?
-        advance(mut state, 1000)
-        assert state.ended
+        advance(mut s, 1000)
+        assert s.player.ended
         player.Player.seek_by(-5000, .Exact)?
-        advance(mut state, 1000)
-        assert !state.ended && state.pos_ms == 695000
+        advance(mut s, 1000)
+        assert !s.player.ended && s.player.pos_ms == 695000
     }
 }
 
 test "space right after leaving the end pauses there" {
-    provide { player.FakePlayer, std.sys.Stdio.Capture } {
-        let state = player.State {}
-        player.FakePlayer.Control.emit_property("duration", "699.0")
-        player.Player.seek_by(1200000, .Keyframe)?
-        advance(mut state, 0)
-        assert state.ended
+    let jumps: Vec<(i64, i64)> = [(-5000, 694000), (-30000, 669000), (-60000, 639000)]
+    for (back, pos) in jumps {
+        provide { player.FakePlayer, std.sys.Stdio.Capture } {
+            let s = Session {}
+            player.FakePlayer.Control.emit_property("duration", "699.0")
+            player.Player.seek_by(1200000, .Keyframe)?
+            advance(mut s, 0)
+            assert s.player.ended
 
-        assert !handle(.Back, mut state)
-        assert !handle(.TogglePause, mut state)
-        advance(mut state, 0)
-        assert !state.ended && state.paused && state.pos_ms == 99000
+            assert !handle(.Jump { ms: back }, mut s)
+            assert !handle(.TogglePause, mut s)
+            advance(mut s, 0)
+            assert !s.player.ended && s.player.paused && s.player.pos_ms == pos
+        }
+    }
+}
+
+test "jumping forward at the end stays there" {
+    provide { player.FakePlayer } {
+        let s = Session { player: player.State { ended: true } }
+        control(.Jump { ms: 5000 }, mut s)?
+        assert s.player.ended
     }
 }
 
 test "space at the end of a paused file plays it" {
     provide { player.FakePlayer, std.sys.Stdio.Capture } {
-        let state = player.State {}
+        let s = Session {}
         player.FakePlayer.Control.emit_property("duration", "699.0")
-        assert !handle(.TogglePause, mut state)
+        assert !handle(.TogglePause, mut s)
         player.Player.seek_by(1200000, .Keyframe)?
-        advance(mut state, 0)
-        assert state.ended && state.paused
+        advance(mut s, 0)
+        assert s.player.ended && s.player.paused
 
-        assert !handle(.TogglePause, mut state)
-        assert !state.paused && state.pos_ms == 0
-        advance(mut state, 0)
-        assert !state.ended && !state.paused && state.pos_ms == 0
-        advance(mut state, 1000)
-        assert state.pos_ms == 1000
+        assert !handle(.TogglePause, mut s)
+        assert !s.player.paused && s.player.pos_ms == 0
+        advance(mut s, 0)
+        assert !s.player.ended && !s.player.paused && s.player.pos_ms == 0
+        advance(mut s, 1000)
+        assert s.player.pos_ms == 1000
     }
 }
 
@@ -305,14 +425,14 @@ priv layer RefusingPlayer: player.Player {
     fn set_muted(on: bool) fails { player.Error } { fail .Refused { reason: "why" } }
     fn set_speed(speed: f64) fails { player.Error } { fail .Refused { reason: "why" } }
     fn select(kind: player.TrackKind, id: i64) fails { player.Error } { fail .Refused { reason: "why" } }
-    fn poll(mut state: player.State) -> bool { false }
+    fn poll(mut s: player.State) -> bool { false }
 }
 
 test "a refused toggle leaves the state alone" {
     provide { RefusingPlayer, std.sys.Stdio.Capture } {
-        let state = player.State {}
-        assert !handle(.TogglePause, mut state)
-        assert !state.paused
+        let s = Session {}
+        assert !handle(.TogglePause, mut s)
+        assert !s.player.paused
         assert std.sys.Stdio.Capture.stderr_text()? == "bleedeo: mpv: why\n"
     }
 }
@@ -321,9 +441,9 @@ test "a refused toggle leaves the state alone" {
 priv fn told(event: str) -> (bool, str) fails { std.Malformed } {
     provide { player.FakePlayer, std.sys.Stdio.Capture } {
         player.FakePlayer.Control.emit(event)
-        let state = player.State {}
-        let stop = refresh(mut state)
-        let _ = refresh(mut state)
+        let s = Session {}
+        let stop = refresh(mut s)
+        let _ = refresh(mut s)
         (stop, std.sys.Stdio.Capture.stderr_text()?)
     }
 }
@@ -337,11 +457,11 @@ test "problems are told once" {
 
 test "software decoding is told once" {
     provide { player.FakePlayer, std.sys.Stdio.Capture } {
-        let state = player.State {}
+        let s = Session {}
         player.FakePlayer.Control.emit_property("hwdec-current", "vaapi")
-        assert !refresh(mut state) && std.sys.Stdio.Capture.stderr_text()? == ""
+        assert !refresh(mut s) && std.sys.Stdio.Capture.stderr_text()? == ""
         player.FakePlayer.Control.emit_property("hwdec-current", "no")
-        assert !refresh(mut state) && !refresh(mut state)
+        assert !refresh(mut s) && !refresh(mut s)
         assert (std.sys.Stdio.Capture.stderr_text()?).split("no hardware decoding").len() == 2
     }
 }

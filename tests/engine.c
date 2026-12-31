@@ -573,6 +573,28 @@ static void the_end_can_be_left_again(void) {
     close_all(host, e);
 }
 
+static void a_burst_of_jumps_leaves_no_backlog(void) {
+    uint64_t host = open_host(), e = open_engine(host);
+    present_app_scene(host);
+    CHECK(set(e, "pause", "yes") == 0);
+    load(e, clip);
+    wait_for(host, e, "\"playback-restart\"");
+    collect(host, e, 300);
+    uint64_t before = published(host);
+    for (int i = 0; i < 15; i++) CHECK(command(e, "[\"seek\", 0.1, \"relative+exact\"]") == 0);
+    collect(host, e, 1000);
+    CHECK(strstr(value_of("seeking"), "\"data\":\"no\""));
+    char const *pos = strstr(value_of("time-pos"), "\"data\":\"");
+    double at = pos ? atof(pos + strlen("\"data\":\"")) : 0;
+    CHECK(at > 1.4 && at < 1.6);
+    uint64_t after = published(host);
+    CHECK(after > before);
+    run_ui(host, 500);
+    CHECK(published(host) == after);
+    if (failures) fprintf(stderr, "at %f after %d pictures\n", at, (int)(after - before));
+    close_all(host, e);
+}
+
 // The position changes with every frame, and each wakeup makes the window redraw its controls.
 static void playing_wakes_the_window_only_so_often(void) {
     uint64_t host = open_host(), e = open_engine(host);
@@ -674,6 +696,7 @@ int main(int argc, char **argv) {
     hardware_decoding_is_reported();
     the_player_state_is_reported();
     the_end_can_be_left_again();
+    a_burst_of_jumps_leaves_no_backlog();
     playing_wakes_the_window_only_so_often();
     broken_drawing_is_fatal();
     unsupported_machines_get_a_reason();

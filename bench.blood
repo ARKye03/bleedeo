@@ -264,7 +264,7 @@ priv fn measure(mut r: ui.app.Runner<ui.app.Main, Msg>, how: How) -> Option<Numb
     needs { ui.WindowHost, player.Player, player.Player.Window, player.Player.Meter, std.sys.Fs, std.sys.Stdio }
     fails { player.Error }
 {
-    let state = player.State {}
+    let s = Session {}
     let n = Numbers { player: "bleedeo", fullscreen: how.fullscreen }
     player.Player.set_muted(true)?
     player.Player.load(how.path)?
@@ -278,7 +278,7 @@ priv fn measure(mut r: ui.app.Runner<ui.app.Main, Msg>, how: How) -> Option<Numb
     let heard = false
     let time_is_up = false
     while r.next(
-        mut state,
+        mut s,
         { _s, mut sh =>
             window(mut sh, how.path)
             sh.fd(player.Player.Window.event_fd(), .Wake)
@@ -296,9 +296,9 @@ priv fn measure(mut r: ui.app.Runner<ui.app.Main, Msg>, how: How) -> Option<Numb
         },
     ) {
         player.Player.Window.resize()
-        if refresh(mut state) { return .None }
+        if refresh(mut s) { return .None }
         // Like measure.lua, warm up from when the file is open, however long that took.
-        if !loaded && state.dur_ms > 0 {
+        if !loaded && s.player.dur_ms > 0 {
             loaded = true
             time_is_up = false
             due = .Some(sample().stats.now_ns + length_of(.Warm, how).ns)
@@ -315,7 +315,7 @@ priv fn measure(mut r: ui.app.Runner<ui.app.Main, Msg>, how: How) -> Option<Numb
         if !(stage is .Warm) { n.unshown_s = .Some(std.f64.max(n.unshown_s ?? 0.0, now.stats.unshown_ns.to_f64() / 1e9)) }
         match stage {
             .Warm => {
-                if obstacle(how, state, now.stats) is .Some(why) {
+                if obstacle(how, s.player, now.stats) is .Some(why) {
                     std.sys.Stdio.eprintln("bleedeo: $why")
                     return .None
                 }
@@ -326,7 +326,7 @@ priv fn measure(mut r: ui.app.Runner<ui.app.Main, Msg>, how: How) -> Option<Numb
                 n.fps = now.stats.fps
                 n.width = now.stats.w.to_u64()
                 n.height = now.stats.h.to_u64()
-                n.decoder = state.hwdec.clone()
+                n.decoder = s.player.hwdec.clone()
                 n.shown = .Some((now.stats.presented - mark.stats.presented).to_u64())
                 n.drops = (now.stats.drops - mark.stats.drops).to_u64()
                 n.decoder_drops = (now.stats.decoder_drops - mark.stats.decoder_drops).to_u64()
@@ -348,7 +348,7 @@ priv fn measure(mut r: ui.app.Runner<ui.app.Main, Msg>, how: How) -> Option<Numb
         match stage {
             .Jump { .. } => {
                 sent_ns = player.Player.Meter.time_jump()
-                player.Player.seek_by(jump_ms(state.pos_ms), .Keyframe)?
+                player.Player.seek_by(jump_ms(s.player.pos_ms), .Keyframe)?
             }
             .Settle => {
                 let _ = add_cpu(mut n, mark, now)
