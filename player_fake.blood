@@ -71,9 +71,24 @@ priv fn report(mut f: Fake, name: str, value: str) { push_event(mut f, property(
 priv fn flag(on: bool) -> str { if on { "yes" } else { "no" } }
 
 priv fn move_to(mut f: Fake, ms: i64) {
+    let end = tell_position(mut f, ms)
+    report(mut f, "eof-reached", flag(ms >= end))
+}
+
+/// Answers where the file ends.
+priv fn tell_position(mut f: Fake, ms: i64) -> i64 {
     let end = if f.now.dur_ms > 0 { f.now.dur_ms } else { std.i64.MAX }
     report(mut f, "time-pos", "${std.num.clamp(ms, 0, end).to_f64() / 1000.0}")
-    report(mut f, "eof-reached", flag(ms >= end))
+    end
+}
+
+/// Paused, mpv shows the last picture of an exact jump past the end, but does not report the end.
+priv fn jump_to(mut f: Fake, ms: i64, mode: SeekMode) {
+    if f.now.paused && mode == .Exact && f.now.dur_ms > 0 && ms >= f.now.dur_ms {
+        let _ = tell_position(mut f, ms)
+    } else {
+        move_to(mut f, ms)
+    }
 }
 
 priv fn advance_fake(mut f: Fake, ms: i64) {
@@ -92,8 +107,8 @@ priv fn carry_out(mut f: Fake, call: Call) {
             move_to(mut f, 0)
         }
         .SetPaused { on } => report(mut f, "pause", flag(on))
-        .SeekTo { ms, .. } => move_to(mut f, ms)
-        .SeekBy { ms, .. } => move_to(mut f, f.now.pos_ms + ms)
+        .SeekTo { ms, mode } => jump_to(mut f, ms, mode)
+        .SeekBy { ms, mode } => jump_to(mut f, f.now.pos_ms + ms, mode)
         .Step { frames: 0 } => {}
         .Step { frames } => {
             report(mut f, "pause", "yes")

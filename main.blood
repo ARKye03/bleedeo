@@ -91,18 +91,26 @@ priv fn control(msg: Msg, mut s: Session) needs { player.Player } fails { player
         .Jump { ms } => {
             // Quick jumps count from the time on screen, because `pos_ms` may be older.
             let to = landing(s, if s.jumped is .Some(j) { j.to_ms } else { s.player.pos_ms }, ms)
+            let silent_end = false
             // mpv would look for a later picture, which takes a while, and not be at the end meanwhile.
             if ms < 0 || !s.player.ended {
                 // Keyframe jumps can land later than the message says, and the last keyframe must not be missed.
                 let latest = std.num.max(to, landing(s, s.player.pos_ms, ms))
                 let near_end = ms > 0 && s.player.dur_ms > 0 && latest > s.player.dur_ms - LAST_KEYFRAME_MS
-                player.Player.seek_by(ms, if ms.abs() < 60000 || near_end { .Exact } else { .Keyframe })?
+                // Paused, mpv shows the last picture but does not report the end.
+                silent_end = near_end && s.player.paused && latest >= s.player.dur_ms
+                if silent_end {
+                    player.Player.seek_to(s.player.dur_ms, .Exact)?
+                } else {
+                    player.Player.seek_by(ms, if ms.abs() < 60000 || near_end { .Exact } else { .Keyframe })?
+                }
                 s.player.pos_ms = latest
-                s.player.ended = false
+                s.player.ended = silent_end
             }
             let sum = if s.jumped is .Some(j) && (j.sum_ms > 0) == (ms > 0) { j.sum_ms + ms } else { ms }
             say(mut s, osd.jump_text(sum, to, s.player.dur_ms))
             s.jumped = .Some(Jumped { sum_ms: sum, to_ms: to })
+            if silent_end { say(mut s, "End") }
         }
         .Volume { by } => {
             let goal = std.num.clamp((s.volume_goal ?? s.player.volume) + by, 0, 100)
@@ -656,6 +664,27 @@ test "long jumps are exact near the end" {
             .SeekBy { ms: 60000, mode: .Exact },
             .SeekBy { ms: -60000, mode: .Keyframe },
         ]
+    }
+}
+
+test "jumping past the end while paused is the end" {
+    provide { player.FakePlayer, std.sys.Stdio.Capture } {
+        let s = Session {}
+        player.FakePlayer.Control.emit_property("duration", "699.0")
+        player.Player.seek_to(695000, .Exact)?
+        advance(mut s, 0)
+        assert said(.TogglePause, mut s) == "Paused"
+        assert said(.Jump { ms: 5000 }, mut s) == "End"
+        advance(mut s, 0)
+        assert s.player.ended && s.player.paused && s.player.pos_ms == 699000
+        assert said(.Jump { ms: -5000 }, mut s) == "-5 s   11:34 / 11:39"
+        advance(mut s, 0)
+        assert !s.player.ended && s.player.paused && s.player.pos_ms == 694000
+        assert said(.Jump { ms: 30000 }, mut s) == "End"
+        advance(mut s, 0)
+        assert said(.TogglePause, mut s) == "Playing"
+        advance(mut s, 1000)
+        assert !s.player.ended && !s.player.paused && s.player.pos_ms == 1000
     }
 }
 
