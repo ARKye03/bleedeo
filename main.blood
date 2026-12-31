@@ -50,9 +50,8 @@ priv fn tick(mut s: Session, now_ns: i64) {
     if next_redraw(s) is .None { hide_message(mut s) }
 }
 
-/// Where a jump by `ms` lands. It starts from the time on screen, because `player.pos_ms` may be older.
-priv fn landing(s: Session, ms: i64) -> i64 {
-    let from = if s.jumped is .Some(j) { j.to_ms } else { s.player.pos_ms }
+/// Where a jump by `ms` from `from` lands.
+priv fn landing(s: Session, from: i64, ms: i64) -> i64 {
     if s.player.dur_ms > 0 { return std.num.clamp(from + ms, 0, s.player.dur_ms) }
     if ms > 0 && s.player.ended { from } else { std.num.max(from + ms, 0) }
 }
@@ -90,12 +89,15 @@ priv fn control(msg: Msg, mut s: Session) needs { player.Player } fails { player
             say(mut s, if s.player.paused { "Paused" } else { "Playing" })
         }
         .Jump { ms } => {
-            let to = landing(s, ms)
+            // Quick jumps count from the time on screen, because `pos_ms` may be older.
+            let to = landing(s, if s.jumped is .Some(j) { j.to_ms } else { s.player.pos_ms }, ms)
             // mpv would look for a later picture, which takes a while, and not be at the end meanwhile.
             if ms < 0 || !s.player.ended {
-                let near_end = ms > 0 && s.player.dur_ms > 0 && to > s.player.dur_ms - LAST_KEYFRAME_MS
+                // Keyframe jumps can land later than the message says, and the last keyframe must not be missed.
+                let latest = std.num.max(to, landing(s, s.player.pos_ms, ms))
+                let near_end = ms > 0 && s.player.dur_ms > 0 && latest > s.player.dur_ms - LAST_KEYFRAME_MS
                 player.Player.seek_by(ms, if ms.abs() < 60000 || near_end { .Exact } else { .Keyframe })?
-                s.player.pos_ms = to
+                s.player.pos_ms = latest
                 s.player.ended = false
             }
             let sum = if s.jumped is .Some(j) && (j.sum_ms > 0) == (ms > 0) { j.sum_ms + ms } else { ms }
@@ -394,6 +396,20 @@ test "quick jumps add up" {
         assert said(.Jump { ms: 5000 }, mut s) == "+5 s   01:55 / 11:39"
         assert said(.TogglePause, mut s) == "Paused"
         assert said(.Jump { ms: 5000 }, mut s) == "+5 s   02:00 / 11:39"
+    }
+}
+
+test "long jumps are exact when playback is nearer the end than the message" {
+    provide { player.FakePlayer, std.sys.Stdio.Capture } {
+        let s = Session { player: player.State { pos_ms: 100000, dur_ms: 699000 } }
+        assert said(.Jump { ms: 60000 }, mut s) == "+60 s   02:40 / 11:39"
+        assert last_call() == .SeekBy { ms: 60000, mode: .Keyframe }
+        player.FakePlayer.Control.emit_property("time-pos", "620")
+        assert !refresh(mut s)
+        assert said(.Jump { ms: 60000 }, mut s) == "+120 s   03:40 / 11:39"
+        assert last_call() == .SeekBy { ms: 60000, mode: .Exact }
+        assert said(.Jump { ms: 60000 }, mut s) == "+180 s   04:40 / 11:39"
+        assert last_call() == .SeekBy { ms: 60000, mode: .Exact }
     }
 }
 
