@@ -141,7 +141,9 @@ priv fn refresh(mut s: Session) -> bool needs { player.Player, std.sys.Stdio } {
     while (try player.Player.poll(mut s.player)) is .Err(e) {
         if report(e) { stop = true } else { take_back(mut s) }
     }
-    if !ended && s.player.ended { say(mut s, "End") }
+    // While a jump back is on screen, this can only be news from before it.
+    let jumped_back = s.jumped is .Some(j) && j.sum_ms < 0
+    if !ended && s.player.ended && !jumped_back { say(mut s, "End") }
     if hardware && s.player.hwdec == "no" {
         std.sys.Stdio.eprintln("bleedeo: no hardware decoding for this video, so it plays in software")
     }
@@ -363,6 +365,19 @@ test "the end is told once" {
         assert said(.TogglePause, mut s) == "Playing"
         advance(mut s, 0)
         assert shown(s) == "Playing"
+    }
+}
+
+test "older news of the end does not replace a jump back" {
+    provide { player.FakePlayer, std.sys.Stdio.Capture } {
+        let s = Session { player: player.State { pos_ms: 698000, dur_ms: 699000 } }
+        assert said(.Jump { ms: -5000 }, mut s) == "-5 s   11:33 / 11:39"
+        player.FakePlayer.Control.emit_property("eof-reached", "yes")
+        assert !refresh(mut s)
+        assert shown(s) == "-5 s   11:33 / 11:39"
+        player.FakePlayer.Control.emit_property("eof-reached", "no")
+        assert !refresh(mut s)
+        assert said(.Jump { ms: -5000 }, mut s) == "-10 s   11:28 / 11:39"
     }
 }
 
