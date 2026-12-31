@@ -3,6 +3,10 @@ namespace bleedeo
 /// The window's video slot that the player draws into.
 priv const SLOT: u32 = 1
 
+/// How far from the end the last keyframe may be. With none left to jump to, mpv would end the file
+/// but keep the old picture.
+priv const LAST_KEYFRAME_MS: i64 = 30000
+
 @derive(Copy, Eq, Show)
 priv enum Msg { TogglePause, Jump { ms: i64 }, Volume { by: i64 }, ToggleMute, ToggleFullscreen, Quit, Wake, Next }
 
@@ -11,6 +15,19 @@ priv struct Session {
     /// The volume asked for last, or None after a refusal. The next press starts from it, because
     /// `player.volume` may still be older.
     volume_goal: Option<i64> = .None
+    /// The same for `player.muted`.
+    mute_goal: Option<bool> = .None
+}
+
+priv fn mute(on: bool, mut s: Session) needs { player.Player } fails { player.Error } {
+    player.Player.set_muted(on)?
+    s.mute_goal = .Some(on)
+    s.player.muted = on
+}
+
+priv fn forget_goals(mut s: Session) {
+    s.volume_goal = .None
+    s.mute_goal = .None
 }
 
 /// What `msg` asks of the player. `s` shows the result at once, without waiting for the player.
@@ -29,23 +46,22 @@ priv fn control(msg: Msg, mut s: Session) needs { player.Player } fails { player
             player.Player.set_paused(!s.player.paused)?
             s.player.paused = !s.player.paused
         }
+        // mpv would look for a later picture, which takes a while, and not be at the end meanwhile.
+        .Jump { ms } if ms > 0 && s.player.ended => {}
         .Jump { ms } => {
-            player.Player.seek_by(ms, if ms.abs() < 60000 { .Exact } else { .Keyframe })?
+            let goal = std.num.max(s.player.pos_ms + ms, 0)
+            let near_end = ms > 0 && s.player.dur_ms > 0 && goal > s.player.dur_ms - LAST_KEYFRAME_MS
+            player.Player.seek_by(ms, if ms.abs() < 60000 || near_end { .Exact } else { .Keyframe })?
+            s.player.pos_ms = if s.player.dur_ms > 0 { std.num.min(goal, s.player.dur_ms) } else { goal }
             if ms < 0 { s.player.ended = false }
         }
         .Volume { by } => {
             let goal = std.num.clamp((s.volume_goal ?? s.player.volume) + by, 0, 100)
             player.Player.set_volume(goal)?
             s.volume_goal = .Some(goal)
-            if s.player.muted {
-                player.Player.set_muted(false)?
-                s.player.muted = false
-            }
+            if s.mute_goal ?? s.player.muted { mute(false, mut s)? }
         }
-        .ToggleMute => {
-            player.Player.set_muted(!s.player.muted)?
-            s.player.muted = !s.player.muted
-        }
+        .ToggleMute => mute(!(s.mute_goal ?? s.player.muted), mut s)?
         _ => {}
     }
 }
@@ -68,7 +84,7 @@ priv fn refresh(mut s: Session) -> bool needs { player.Player, std.sys.Stdio } {
     let hardware = s.player.hwdec != "no"
     let stop = false
     while (try player.Player.poll(mut s.player)) is .Err(e) {
-        if report(e) { stop = true } else { s.volume_goal = .None }
+        if report(e) { stop = true } else { forget_goals(mut s) }
     }
     if hardware && s.player.hwdec == "no" {
         std.sys.Stdio.eprintln("bleedeo: no hardware decoding for this video, so it plays in software")
@@ -81,7 +97,7 @@ priv fn handle(msg: Msg, mut s: Session) -> bool needs { player.Player, std.sys.
     // News from before this key would otherwise undo it in `s`, and the next press would repeat it.
     let stop = msg is .TogglePause | .ToggleMute | .Volume { .. } && refresh(mut s)
     if (try control(msg, mut s)) is .Err(e) {
-        if report(e) { stop = true } else { s.volume_goal = .None }
+        if report(e) { stop = true } else { forget_goals(mut s) }
     }
     stop
 }
@@ -99,6 +115,8 @@ priv fn draw(mut v: ui.View<Msg>) {
     v.key(.Up, ui.Mods {}, .Volume { by: 5 })
     v.key(.Down, ui.Mods {}, .Volume { by: -5 })
     v.key(.Char { ch: 109 }, ui.Mods {}, .ToggleMute)
+    // Caps Lock makes it a capital M.
+    v.key(.Char { ch: 77 }, ui.Mods {}, .ToggleMute)
     v.key(.Char { ch: 102 }, ui.Mods {}, .ToggleFullscreen)
     v.key(.Escape, ui.Mods {}, .Quit)
     let size = ui.Size { w: v.width(), h: v.height() }
@@ -233,6 +251,7 @@ test "each key does its job" {
         (.Up, none, .Volume { by: 5 }),
         (.Down, none, .Volume { by: -5 }),
         (.Char { ch: 109 }, none, .ToggleMute),
+        (.Char { ch: 77 }, none, .ToggleMute),
         (.Char { ch: 102 }, none, .ToggleFullscreen),
         (.Escape, none, .Quit),
     ]
@@ -342,6 +361,17 @@ test "a quick second mute press unmutes" {
     }
 }
 
+test "older mute news does not undo a newer press" {
+    provide { player.FakePlayer, std.sys.Stdio.Capture } {
+        let s = Session {}
+        assert !handle(.ToggleMute, mut s)
+        assert !handle(.ToggleMute, mut s)
+        player.FakePlayer.Control.emit_property("mute", "yes")
+        assert !handle(.ToggleMute, mut s)
+        assert last_call() == .SetMuted { on: true }
+    }
+}
+
 test "quick toggles alternate" {
     provide { player.FakePlayer, std.sys.Stdio.Capture } {
         let s = Session {}
@@ -407,6 +437,23 @@ test "jumping forward at the end stays there" {
         let s = Session { player: player.State { ended: true } }
         control(.Jump { ms: 5000 }, mut s)?
         assert s.player.ended
+        assert player.FakePlayer.Control.calls() == []
+    }
+}
+
+test "long jumps are exact near the end" {
+    provide { player.FakePlayer } {
+        let s = Session { player: player.State { pos_ms: 500000, dur_ms: 699000 } }
+        for _ in 0..4 { control(.Jump { ms: 60000 }, mut s)? }
+        assert s.player.pos_ms == 699000
+        control(.Jump { ms: -60000 }, mut s)?
+        assert player.FakePlayer.Control.calls() == [
+            .SeekBy { ms: 60000, mode: .Keyframe },
+            .SeekBy { ms: 60000, mode: .Keyframe },
+            .SeekBy { ms: 60000, mode: .Exact },
+            .SeekBy { ms: 60000, mode: .Exact },
+            .SeekBy { ms: -60000, mode: .Keyframe },
+        ]
     }
 }
 
