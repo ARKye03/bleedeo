@@ -22,7 +22,10 @@ priv fn control(msg: Msg, mut state: player.State) needs { player.Player } fails
             player.Player.set_paused(!state.paused)?
             state.paused = !state.paused
         }
-        .Back => player.Player.seek_by(-600000, .Keyframe)?
+        .Back => {
+            player.Player.seek_by(-600000, .Keyframe)?
+            state.ended = false
+        }
         .Forward => player.Player.seek_by(600000, .Keyframe)?
         _ => {}
     }
@@ -256,6 +259,21 @@ test "the end can be left again" {
         player.Player.seek_by(-5000, .Exact)?
         advance(mut state, 1000)
         assert !state.ended && state.pos_ms == 695000
+    }
+}
+
+test "space right after leaving the end pauses there" {
+    provide { player.FakePlayer, std.sys.Stdio.Capture } {
+        let state = player.State {}
+        player.FakePlayer.Control.emit_property("duration", "699.0")
+        player.Player.seek_by(1200000, .Keyframe)?
+        advance(mut state, 0)
+        assert state.ended
+
+        assert !handle(.Back, mut state)
+        assert !handle(.TogglePause, mut state)
+        advance(mut state, 0)
+        assert !state.ended && state.paused && state.pos_ms == 99000
     }
 }
 
