@@ -507,8 +507,9 @@ static void hardware_decoding_is_reported(void) {
 }
 
 // Runs the UI for `ms` and keeps the last event for each property.
-static char last_value[10][512];
-static char const *const properties[10] = {"path", "time-pos", "duration", "pause", "seeking", "volume", "mute", "speed", "hwdec-current", "track-list"};
+#define PROPERTIES 11
+static char last_value[PROPERTIES][512];
+static char const *const properties[PROPERTIES] = {"path", "time-pos", "duration", "pause", "seeking", "volume", "mute", "speed", "hwdec-current", "track-list", "eof-reached"};
 
 static void collect(uint64_t host, uint64_t e, uint64_t ms) {
     char event[4096], name[64];
@@ -516,7 +517,7 @@ static void collect(uint64_t host, uint64_t e, uint64_t ms) {
     for (uint64_t end = now_ms() + ms; now_ms() < end; run_ui(host, 5)) {
         for (int32_t len; (len = bleedeo_engine_next_event(e, (uint8_t *)event, sizeof event - 1)) > 0;) {
             event[len] = 0;
-            for (int i = 0; i < 10; i++) {
+            for (int i = 0; i < PROPERTIES; i++) {
                 snprintf(name, sizeof name, "\"name\":\"%s\"", properties[i]);
                 if (strstr(event, name)) snprintf(last_value[i], sizeof last_value[i], "%s", event);
             }
@@ -525,7 +526,7 @@ static void collect(uint64_t host, uint64_t e, uint64_t ms) {
 }
 
 static char const *value_of(char const *property) {
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < PROPERTIES; i++) {
         if (strcmp(properties[i], property) == 0) return last_value[i];
     }
     return "";
@@ -549,6 +550,26 @@ static void the_player_state_is_reported(void) {
     CHECK(command(e, "[\"stop\"]") == 0);
     collect(host, e, 500);
     CHECK(*value_of("duration") && !strstr(value_of("duration"), "\"data\""));
+    close_all(host, e);
+}
+
+static void the_end_can_be_left_again(void) {
+    uint64_t host = open_host(), e = open_engine(host);
+    present_app_scene(host);
+    load(e, clip);
+    wait_published(host, 5);
+    collect(host, e, 200);
+    CHECK(command(e, "[\"seek\", 10, \"absolute+exact\"]") == 0);
+    collect(host, e, 1000);
+    CHECK(strstr(value_of("eof-reached"), "\"data\":\"yes\""));
+    CHECK(!*value_of("pause"));
+    CHECK(command(e, "[\"seek\", 0, \"absolute+exact\"]") == 0);
+    collect(host, e, 1000);
+    CHECK(strstr(value_of("eof-reached"), "\"data\":\"no\""));
+    CHECK(!*value_of("pause"));
+    char const *pos = strstr(value_of("time-pos"), "\"data\":\"");
+    double at = pos ? atof(pos + strlen("\"data\":\"")) : 0;
+    CHECK(at > 0.2 && at < 1.5);
     close_all(host, e);
 }
 
@@ -652,6 +673,7 @@ int main(int argc, char **argv) {
     bad_commands_are_refused();
     hardware_decoding_is_reported();
     the_player_state_is_reported();
+    the_end_can_be_left_again();
     playing_wakes_the_window_only_so_often();
     broken_drawing_is_fatal();
     unsupported_machines_get_a_reason();

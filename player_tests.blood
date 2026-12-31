@@ -103,6 +103,14 @@ test "a property that is gone falls back to its default" {
     assert state == State {}
 }
 
+test "the end of the file is told" {
+    let state = State {}
+    assert fold(mut state, property("eof-reached", "yes"))? && state.ended
+    assert fold(mut state, property("eof-reached", "no"))? && !state.ended
+    assert fold(mut state, property("eof-reached", "yes"))?
+    assert fold(mut state, "{\"event\":\"property-change\",\"name\":\"eof-reached\"}")? && !state.ended
+}
+
 test "values that make no sense are ignored" {
     let state = folded([property("duration", "10.0"), property("speed", "2.0")])?
     let before = state.clone()

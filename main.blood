@@ -9,6 +9,15 @@ priv enum Msg { TogglePause, Back, Forward, ToggleFullscreen, Quit, Wake, Next }
 /// What `msg` asks of the player. `state` shows the result at once, without waiting for the player.
 priv fn control(msg: Msg, mut state: player.State) needs { player.Player } fails { player.Error } {
     match msg {
+        .TogglePause if state.ended => {
+            player.Player.seek_to(0, .Exact)?
+            state.ended = false
+            state.pos_ms = 0
+            if state.paused {
+                player.Player.set_paused(false)?
+                state.paused = false
+            }
+        }
         .TogglePause => {
             player.Player.set_paused(!state.paused)?
             state.paused = !state.paused
@@ -217,6 +226,54 @@ test "quick toggles alternate" {
             player.FakePlayer.Control.advance(0)
         }
         assert player.FakePlayer.Control.calls() == [.SetPaused { on: true }, .SetPaused { on: false }, .SetPaused { on: true }]
+    }
+}
+
+/// Carries out the calls so far, plays on for `ms`, and brings `state` up to date.
+priv fn advance(mut state: player.State, ms: i64) needs { player.Player, player.FakePlayer.Control, std.sys.Stdio } {
+    player.FakePlayer.Control.advance(ms)
+    assert !refresh(mut state)
+}
+
+test "the end can be left again" {
+    provide { player.FakePlayer, std.sys.Stdio.Capture } {
+        let state = player.State {}
+        player.FakePlayer.Control.emit_property("duration", "699.0")
+        player.Player.seek_by(1200000, .Keyframe)?
+        advance(mut state, 0)
+        assert state.ended && !state.paused && state.pos_ms == 699000
+
+        assert !handle(.TogglePause, mut state)
+        assert !state.ended && !state.paused && state.pos_ms == 0
+        let calls = player.FakePlayer.Control.calls()
+        assert calls[calls.len() - 1] == .SeekTo { ms: 0, mode: .Exact }
+        advance(mut state, 0)
+        assert !state.ended && !state.paused && state.pos_ms == 0
+
+        player.Player.seek_by(1200000, .Keyframe)?
+        advance(mut state, 1000)
+        assert state.ended
+        player.Player.seek_by(-5000, .Exact)?
+        advance(mut state, 1000)
+        assert !state.ended && state.pos_ms == 695000
+    }
+}
+
+test "space at the end of a paused file plays it" {
+    provide { player.FakePlayer, std.sys.Stdio.Capture } {
+        let state = player.State {}
+        player.FakePlayer.Control.emit_property("duration", "699.0")
+        assert !handle(.TogglePause, mut state)
+        player.Player.seek_by(1200000, .Keyframe)?
+        advance(mut state, 0)
+        assert state.ended && state.paused
+
+        assert !handle(.TogglePause, mut state)
+        assert !state.paused && state.pos_ms == 0
+        advance(mut state, 0)
+        assert !state.ended && !state.paused && state.pos_ms == 0
+        advance(mut state, 1000)
+        assert state.pos_ms == 1000
     }
 }
 

@@ -73,6 +73,7 @@ priv fn flag(on: bool) -> str { if on { "yes" } else { "no" } }
 priv fn move_to(mut f: Fake, ms: i64) {
     let end = if f.now.dur_ms > 0 { f.now.dur_ms } else { std.i64.MAX }
     report(mut f, "time-pos", "${std.num.clamp(ms, 0, end).to_f64() / 1000.0}")
+    report(mut f, "eof-reached", flag(ms >= end))
 }
 
 priv fn advance_fake(mut f: Fake, ms: i64) {
@@ -81,7 +82,7 @@ priv fn advance_fake(mut f: Fake, ms: i64) {
         f.done += 1
         carry_out(mut f, call)
     }
-    if !f.now.paused && ms > 0 { move_to(mut f, f.now.pos_ms + (ms.to_f64() * f.now.speed).to_i64()) }
+    if !f.now.paused && !f.now.ended && ms > 0 { move_to(mut f, f.now.pos_ms + (ms.to_f64() * f.now.speed).to_i64()) }
 }
 
 priv fn carry_out(mut f: Fake, call: Call) {

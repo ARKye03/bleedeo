@@ -24,7 +24,7 @@ blood build
 
 | Key | Action |
 |---|---|
-| Space | Pause or resume |
+| Space | Pause or resume, or replay at the end |
 | Left / Right | Jump 10 minutes back or forward |
 | F | Toggle fullscreen |
 | Esc | Quit |

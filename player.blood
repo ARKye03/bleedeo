@@ -59,6 +59,8 @@ pub struct State {
     pub pos_ms: i64 = 0
     pub dur_ms: i64 = 0
     pub paused: bool = false
+    /// Playback reached the end of the file. Only a seek leaves it, so `paused` still tells what the user wants.
+    pub ended: bool = false
     pub seeking: bool = false
     pub volume: i64 = 100
     pub muted: bool = false
@@ -199,6 +201,7 @@ priv fn set_property(mut state: State, name: str, move value: Option<str>) -> bo
         "volume" => change(mut state.volume, whole(value ?? "100", 1.0))
         "speed" => change(mut state.speed, number(value ?? "1"))
         "pause" => change(mut state.paused, .Some(value == .Some("yes")))
+        "eof-reached" => change(mut state.ended, .Some(value == .Some("yes")))
         "seeking" => change(mut state.seeking, .Some(value == .Some("yes")))
         "mute" => change(mut state.muted, .Some(value == .Some("yes")))
         "track-list" => change(mut state.tracks, (try std.json.decode<Vec<Track>>(value ?? "[]")).ok())

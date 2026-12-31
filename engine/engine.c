@@ -412,7 +412,8 @@ static bool start_mpv(Engine *e) {
     e->mpv = mpv_create();
     if (!e->mpv) return fail(&last_error, "mpv did not start; it needs the C numeric locale");
     static char const *const options[][2] = {
-        {"config", "no"}, {"vo", "libmpv"}, {"hwdec", "vaapi"}, {"keep-open", "yes"}, {"ytdl", "no"}, {"load-scripts", "no"},
+        {"config", "no"}, {"vo", "libmpv"}, {"hwdec", "vaapi"}, {"keep-open", "yes"}, {"keep-open-pause", "no"},
+        {"ytdl", "no"}, {"load-scripts", "no"},
     };
     int status = 0;
     for (size_t i = 0; i < sizeof options / sizeof *options; i++) {
@@ -422,6 +423,7 @@ static bool start_mpv(Engine *e) {
     mpv_set_wakeup_callback(e->mpv, on_wakeup, e);
     static char const *const observed[] = {
         "path", "time-pos", "duration", "pause", "seeking", "volume", "mute", "speed", "hwdec-current", "track-list",
+        "eof-reached",
     };
     for (size_t i = 0; i < sizeof observed / sizeof *observed; i++) {
         mpv_observe_property(e->mpv, 0, observed[i], MPV_FORMAT_STRING);
