@@ -1,0 +1,72 @@
+namespace bleedeo.osd
+
+test "times are short below an hour" {
+    assert clock(0, false) == "00:00"
+    assert clock(105000, false) == "01:45"
+    assert clock(105999, false) == "01:45"
+    assert clock(105000, true) == "0:01:45"
+    assert clock(3705000, true) == "1:01:45"
+}
+
+test "jumps tell how far and where to" {
+    assert jump_text(5000, 105000, 699000) == "+5 s   01:45 / 11:39"
+    assert jump_text(-60000, 0, 699000) == "-60 s   00:00 / 11:39"
+    assert jump_text(5000, 105000, 3705000) == "+5 s   0:01:45 / 1:01:45"
+}
+
+test "jumps leave out an unknown duration" {
+    assert jump_text(5000, 5000, 0) == "+5 s   00:05"
+    assert jump_text(5000, 3705000, 0) == "+5 s   1:01:45"
+}
+
+priv const START_MS: i64 = 7000
+
+priv fn ns(ms: i64) -> i64 { (START_MS + ms) * 1000000 }
+
+priv fn example() -> Message { Message { text: "End", since_ns: ns(0) } }
+
+test "a message stays for a second, then fades" {
+    let m = example()
+    assert opacity(m, ns(0)) == 1.0 && opacity(m, ns(999)) == 1.0
+    let fading = opacity(m, ns(1100))
+    assert fading > 0.0 && fading < 1.0 && opacity(m, ns(1150)) < fading
+    assert opacity(m, ns(1200)) == 0.0 && opacity(m, ns(9000)) == 0.0
+}
+
+test "a message is drawn again only while it fades" {
+    let m = example()
+    assert next_change(m, ns(0)) == .Some(ns(1000))
+    assert next_change(m, ns(1200)) == .None && next_change(m, ns(9000)) == .None
+    let now = ns(0)
+    let draws: i64 = 1
+    while next_change(m, now) is .Some(at) {
+        assert at > now && at <= ns(1200)
+        now = at
+        draws += 1
+    }
+    assert now == ns(1200) && draws <= 15
+}
+
+priv fn draw_example(text: str, width: f32) -> (ui.Rect, ui.Rect) {
+    let scene = ui.Scene.open<bool>(16, width, 180.0)
+    let shell = ui.Window.headless(.Dark)
+    let m = Message { text: text.clone(), since_ns: 0 }
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, { m, mut v =>
+        v.stack("video", ui.Box.fill()) { mut v => draw(mut v, m, 0) }
+    })
+    let panel = ui.key("video").child("message").child("panel")
+    let nowhere = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    (scene.rect_of(panel) ?? nowhere, scene.rect_of(panel.child("text")) ?? nowhere)
+}
+
+test "the longest message fits a narrow window" {
+    let (panel, text) = draw_example(jump_text(-3600000, 36000000, 39600000), 320.0)
+    assert panel.x == 24.0 && panel.y == 24.0
+    assert text.w > 0.0 && text.x >= panel.x && text.x + text.w <= panel.x + panel.w
+    assert panel.x + panel.w <= 320.0 && panel.y + panel.h <= 180.0
+}
+
+test "the panel is no wider than its text needs" {
+    let (panel, text) = draw_example("End", 1280.0)
+    assert text.w > 0.0 && panel.w < text.w + 40.0
+}

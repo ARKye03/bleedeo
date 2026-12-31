@@ -10,6 +10,10 @@ priv const LAST_KEYFRAME_MS: i64 = 30000
 @derive(Copy, Eq, Show)
 priv enum Msg { TogglePause, Jump { ms: i64 }, Volume { by: i64 }, ToggleMute, ToggleFullscreen, Quit, Wake, Next }
 
+/// The jumps that the message on screen adds up.
+@derive(Copy)
+priv struct Jumped { sum_ms: i64, to_ms: i64 }
+
 priv struct Session {
     player: player.State = player.State {}
     /// The volume asked for last, or None after a refusal. The next press starts from it, because
@@ -17,6 +21,40 @@ priv struct Session {
     volume_goal: Option<i64> = .None
     /// The same for `player.muted`.
     mute_goal: Option<bool> = .None
+    message: Option<osd.Message> = .None
+    /// None if `message` is not about a jump.
+    jumped: Option<Jumped> = .None
+    /// The time as of the last `tick`.
+    now_ns: i64 = 0
+}
+
+/// Shows `text` instead of the message before it.
+priv fn say(mut s: Session, move text: str) {
+    s.message = .Some(osd.Message { text: move text, since_ns: s.now_ns })
+    s.jumped = .None
+}
+
+priv fn hide_message(mut s: Session) {
+    s.message = .None
+    s.jumped = .None
+}
+
+/// When the message has to be drawn again, or None if there is nothing to wait for.
+priv fn next_redraw(s: Session) -> Option<i64> {
+    if s.message is .Some(m) { osd.next_change(m, s.now_ns) } else { .None }
+}
+
+/// Moves the clock on, and drops the message once it is gone.
+priv fn tick(mut s: Session, now_ns: i64) {
+    s.now_ns = now_ns
+    if next_redraw(s) is .None { hide_message(mut s) }
+}
+
+/// Where a jump by `ms` lands. It starts from the time on screen, because `player.pos_ms` may be older.
+priv fn landing(s: Session, ms: i64) -> i64 {
+    let from = if s.jumped is .Some(j) { j.to_ms } else { s.player.pos_ms }
+    if s.player.dur_ms > 0 { return std.num.clamp(from + ms, 0, s.player.dur_ms) }
+    if ms > 0 && s.player.ended { from } else { std.num.max(from + ms, 0) }
 }
 
 priv fn mute(on: bool, mut s: Session) needs { player.Player } fails { player.Error } {
@@ -25,12 +63,15 @@ priv fn mute(on: bool, mut s: Session) needs { player.Player } fails { player.Er
     s.player.muted = on
 }
 
-priv fn forget_goals(mut s: Session) {
+/// After a refusal, because the player did not do what `s` says.
+priv fn take_back(mut s: Session) {
+    hide_message(mut s)
     s.volume_goal = .None
     s.mute_goal = .None
 }
 
-/// What `msg` asks of the player. `s` shows the result at once, without waiting for the player.
+/// What `msg` asks of the player. `s` shows the result at once, without waiting for the player, and
+/// has a message about it.
 priv fn control(msg: Msg, mut s: Session) needs { player.Player } fails { player.Error } {
     match msg {
         .TogglePause if s.player.ended => {
@@ -41,27 +82,38 @@ priv fn control(msg: Msg, mut s: Session) needs { player.Player } fails { player
                 player.Player.set_paused(false)?
                 s.player.paused = false
             }
+            say(mut s, "Playing")
         }
         .TogglePause => {
             player.Player.set_paused(!s.player.paused)?
             s.player.paused = !s.player.paused
+            say(mut s, if s.player.paused { "Paused" } else { "Playing" })
         }
-        // mpv would look for a later picture, which takes a while, and not be at the end meanwhile.
-        .Jump { ms } if ms > 0 && s.player.ended => {}
         .Jump { ms } => {
-            let goal = std.num.max(s.player.pos_ms + ms, 0)
-            let near_end = ms > 0 && s.player.dur_ms > 0 && goal > s.player.dur_ms - LAST_KEYFRAME_MS
-            player.Player.seek_by(ms, if ms.abs() < 60000 || near_end { .Exact } else { .Keyframe })?
-            s.player.pos_ms = if s.player.dur_ms > 0 { std.num.min(goal, s.player.dur_ms) } else { goal }
-            if ms < 0 { s.player.ended = false }
+            let to = landing(s, ms)
+            // mpv would look for a later picture, which takes a while, and not be at the end meanwhile.
+            if ms < 0 || !s.player.ended {
+                let near_end = ms > 0 && s.player.dur_ms > 0 && to > s.player.dur_ms - LAST_KEYFRAME_MS
+                player.Player.seek_by(ms, if ms.abs() < 60000 || near_end { .Exact } else { .Keyframe })?
+                s.player.pos_ms = to
+                s.player.ended = false
+            }
+            let sum = if s.jumped is .Some(j) && (j.sum_ms > 0) == (ms > 0) { j.sum_ms + ms } else { ms }
+            say(mut s, osd.jump_text(sum, to, s.player.dur_ms))
+            s.jumped = .Some(Jumped { sum_ms: sum, to_ms: to })
         }
         .Volume { by } => {
             let goal = std.num.clamp((s.volume_goal ?? s.player.volume) + by, 0, 100)
             player.Player.set_volume(goal)?
             s.volume_goal = .Some(goal)
             if s.mute_goal ?? s.player.muted { mute(false, mut s)? }
+            say(mut s, "Volume $goal%")
         }
-        .ToggleMute => mute(!(s.mute_goal ?? s.player.muted), mut s)?
+        .ToggleMute => {
+            let on = !(s.mute_goal ?? s.player.muted)
+            mute(on, mut s)?
+            say(mut s, if on { "Muted" } else { "Volume ${s.volume_goal ?? s.player.volume}%" })
+        }
         _ => {}
     }
 }
@@ -82,10 +134,12 @@ priv fn report(e: player.Error) -> bool needs { std.sys.Stdio } {
 /// Brings `s` up to date, and answers whether the player has to stop.
 priv fn refresh(mut s: Session) -> bool needs { player.Player, std.sys.Stdio } {
     let hardware = s.player.hwdec != "no"
+    let ended = s.player.ended
     let stop = false
     while (try player.Player.poll(mut s.player)) is .Err(e) {
-        if report(e) { stop = true } else { forget_goals(mut s) }
+        if report(e) { stop = true } else { take_back(mut s) }
     }
+    if !ended && s.player.ended { say(mut s, "End") }
     if hardware && s.player.hwdec == "no" {
         std.sys.Stdio.eprintln("bleedeo: no hardware decoding for this video, so it plays in software")
     }
@@ -97,12 +151,13 @@ priv fn handle(msg: Msg, mut s: Session) -> bool needs { player.Player, std.sys.
     // News from before this key would otherwise undo it in `s`, and the next press would repeat it.
     let stop = msg is .TogglePause | .ToggleMute | .Volume { .. } && refresh(mut s)
     if (try control(msg, mut s)) is .Err(e) {
-        if report(e) { stop = true } else { forget_goals(mut s) }
+        if report(e) { stop = true } else { take_back(mut s) }
     }
     stop
 }
 
-priv fn draw(mut v: ui.View<Msg>) {
+/// `now_ns` tells how far `message` has faded.
+priv fn draw(mut v: ui.View<Msg>, message: Option<osd.Message>, now_ns: i64) {
     v.key(.Space, ui.Mods {}, .TogglePause)
     let ctrl = ui.Mods { cmd: true }
     let shift = ui.Mods { shift: true }
@@ -123,6 +178,7 @@ priv fn draw(mut v: ui.View<Msg>) {
     let black = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 1.0)) })
     v.stack("video", ui.Box { w: .Fill, h: .Fill, style: black }) { mut v =>
         if ui.ExternalSlot.new(SLOT) is .Some(slot) { v.image("frame", size, ui.ImageId.external(slot)) }
+        if message is .Some(m) { osd.draw(mut v, m, now_ns) }
     }
 }
 
@@ -143,7 +199,7 @@ priv fn open_window(mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.W
             window(mut sh, APP_TITLE)
             sh.frame()
         },
-        { _id, _s, mut v => draw(mut v) },
+        { _id, _s, mut v => draw(mut v, .None, 0) },
         { mut _s, move msg, mut cmds => if msg == .Quit { cmds.quit() } },
     ) {
         // The runner would try to open the window again on every turn.
@@ -161,12 +217,14 @@ priv fn play(mut r: ui.app.Runner<ui.app.Main, Msg>, path: str) -> bool needs { 
     player.Player.load(path)?
     while r.next(
         mut s,
-        { _s, mut sh =>
+        { s, mut sh =>
             window(mut sh, path)
             sh.fd(player.Player.Window.event_fd(), .Wake)
+            if next_redraw(s) is .Some(at) { sh.at("message", at.to_u64(), .Next) }
         },
-        { _id, _s, mut v => draw(mut v) },
+        { _id, s, mut v => draw(mut v, s.message, s.now_ns) },
         { mut s, move msg, mut cmds =>
+            tick(mut s, ui.WindowHost.now_ns().to_i64())
             if handle(msg, mut s) {
                 ok = false
                 cmds.quit()
@@ -179,10 +237,13 @@ priv fn play(mut r: ui.app.Runner<ui.app.Main, Msg>, path: str) -> bool needs { 
         },
     ) {
         player.Player.Window.resize()
+        let drawn = s.message.clone()
+        tick(mut s, ui.WindowHost.now_ns().to_i64())
         if refresh(mut s) {
             ok = false
             r.request_quit()
         }
+        if s.message != drawn { r.invalidate(ui.app.MAIN) }
     }
     ok
 }
@@ -236,7 +297,7 @@ test "each key does its job" {
     let scene = ui.Scene.open<Msg>(16, 320.0, 180.0)
     let shell = ui.Window.headless(.Dark)
     let pressed = Pressed {}
-    let _ = scene.step_with(pressed, mut shell, ui.OutlineText {}, { _p, mut v => draw(mut v) })
+    let _ = scene.step_with(pressed, mut shell, ui.OutlineText {}, { _p, mut v => draw(mut v, .None, 0) })
     let none = ui.Mods {}
     let ctrl = ui.Mods { cmd: true }
     let shift = ui.Mods { shift: true }
@@ -257,11 +318,121 @@ test "each key does its job" {
     ]
     for (key, mods, want) in keys {
         pressed.last = .Wake
-        scene.input_with(mut pressed, .Key { key, mods }, { _p, mut v => draw(mut v) }, { mut p, move msg, move cmds =>
+        scene.input_with(mut pressed, .Key { key, mods }, { _p, mut v => draw(mut v, .None, 0) }, { mut p, move msg, move cmds =>
             p.last = msg
             cmds
         })
         assert pressed.last == want
+    }
+}
+
+/// What is on screen right after `msg`.
+priv fn said(msg: Msg, mut s: Session) -> str needs { player.Player, std.sys.Stdio } {
+    assert !handle(msg, mut s)
+    shown(s)
+}
+
+priv fn shown(s: Session) -> str { if s.message is .Some(m) { m.text.clone() } else { "" } }
+
+test "every key answers on screen" {
+    provide { player.FakePlayer, std.sys.Stdio.Capture } {
+        let s = Session { player: player.State { volume: 60 } }
+        assert said(.TogglePause, mut s) == "Paused"
+        assert said(.TogglePause, mut s) == "Playing"
+        assert said(.Volume { by: 5 }, mut s) == "Volume 65%"
+        assert said(.ToggleMute, mut s) == "Muted"
+        assert said(.ToggleMute, mut s) == "Volume 65%"
+        assert said(.ToggleMute, mut s) == "Muted"
+        assert said(.Volume { by: -5 }, mut s) == "Volume 60%"
+        assert said(.Jump { ms: 5000 }, mut s) == "+5 s   00:05"
+    }
+}
+
+test "the end is told once" {
+    provide { player.FakePlayer, std.sys.Stdio.Capture } {
+        let s = Session {}
+        player.FakePlayer.Control.emit_property("duration", "699.0")
+        player.Player.seek_by(1200000, .Keyframe)?
+        advance(mut s, 0)
+        assert shown(s) == "End"
+        tick(mut s, 1200000000)
+        advance(mut s, 1000)
+        assert s.player.ended && s.message is .None
+        assert said(.TogglePause, mut s) == "Playing"
+        advance(mut s, 0)
+        assert shown(s) == "Playing"
+    }
+}
+
+test "forward jumps at the end still answer" {
+    provide { player.FakePlayer, std.sys.Stdio.Capture } {
+        let s = Session { player: player.State { pos_ms: 698960, dur_ms: 699000, ended: true } }
+        assert said(.Jump { ms: 5000 }, mut s) == "+5 s   11:39 / 11:39"
+        assert said(.Jump { ms: 5000 }, mut s) == "+10 s   11:39 / 11:39"
+        assert player.FakePlayer.Control.calls() == []
+        assert said(.Jump { ms: -5000 }, mut s) == "-5 s   11:34 / 11:39"
+        let unknown = Session { player: player.State { pos_ms: 698960, ended: true } }
+        assert said(.Jump { ms: 5000 }, mut unknown) == "+5 s   11:38"
+    }
+}
+
+test "quick jumps add up" {
+    provide { player.FakePlayer, std.sys.Stdio.Capture } {
+        let s = Session { player: player.State { pos_ms: 100000, dur_ms: 699000 } }
+        assert said(.Jump { ms: 5000 }, mut s) == "+5 s   01:45 / 11:39"
+        tick(mut s, 300000000)
+        player.FakePlayer.Control.emit_property("time-pos", "100.2")
+        assert !refresh(mut s)
+        assert said(.Jump { ms: 5000 }, mut s) == "+10 s   01:50 / 11:39"
+        tick(mut s, 600000000)
+        assert said(.Jump { ms: 5000 }, mut s) == "+15 s   01:55 / 11:39"
+        assert said(.Jump { ms: -5000 }, mut s) == "-5 s   01:50 / 11:39"
+        tick(mut s, 1799000000)
+        assert shown(s) == "-5 s   01:50 / 11:39"
+        tick(mut s, 1800000000)
+        assert s.message is .None
+        assert said(.Jump { ms: 5000 }, mut s) == "+5 s   01:55 / 11:39"
+        assert said(.TogglePause, mut s) == "Paused"
+        assert said(.Jump { ms: 5000 }, mut s) == "+5 s   02:00 / 11:39"
+    }
+}
+
+test "jump messages stay within the file" {
+    provide { player.FakePlayer, std.sys.Stdio.Capture } {
+        let start = Session { player: player.State { pos_ms: 2000, dur_ms: 699000 } }
+        assert said(.Jump { ms: -5000 }, mut start) == "-5 s   00:00 / 11:39"
+        let end = Session { player: player.State { pos_ms: 697000, dur_ms: 699000 } }
+        assert said(.Jump { ms: 5000 }, mut end) == "+5 s   11:39 / 11:39"
+    }
+}
+
+test "refused calls say nothing" {
+    provide { player.FakePlayer, std.sys.Stdio.Capture } {
+        let s = Session {}
+        provide { RefusingPlayer } {
+            for msg in [Msg.TogglePause, .Jump { ms: 5000 }, .Volume { by: 5 }, .ToggleMute] { assert said(msg, mut s) == "" }
+        }
+        assert said(.Volume { by: -5 }, mut s) == "Volume 95%"
+        player.FakePlayer.Control.emit("{\"event\":\"command-failed\",\"error\":\"why\"}")
+        assert !refresh(mut s)
+        assert shown(s) == ""
+    }
+}
+
+test "a message that is gone is not drawn" {
+    provide { player.FakePlayer, std.sys.Stdio.Capture } {
+        let s = Session {}
+        let scene = ui.Scene.open<Msg>(16, 320.0, 180.0)
+        let shell = ui.Window.headless(.Dark)
+        let node = ui.key("video").child("message")
+        assert said(.TogglePause, mut s) == "Paused"
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, { s, mut v => draw(mut v, s.message, s.now_ns) })
+        assert scene.rect_of(node).is_some()
+        tick(mut s, 1200000000)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, { s, mut v => draw(mut v, s.message, s.now_ns) })
+        assert scene.rect_of(node).is_none()
+        assert next_redraw(s) == .None
     }
 }
 

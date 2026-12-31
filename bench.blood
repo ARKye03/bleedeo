@@ -284,7 +284,7 @@ priv fn measure(mut r: ui.app.Runner<ui.app.Main, Msg>, how: How) -> Option<Numb
             sh.fd(player.Player.Window.event_fd(), .Wake)
             if due is .Some(at) { sh.at("stage", at.to_u64(), .Next) }
         },
-        { _id, _s, mut v => draw(mut v) },
+        { _id, _s, mut v => draw(mut v, .None, 0) },
         { mut _s, move msg, mut cmds =>
             heard = true
             if msg == .Next { time_is_up = true }

@@ -1,0 +1,65 @@
+namespace bleedeo.osd
+
+priv const HOUR_MS: i64 = 3600000
+
+priv const FADE_AFTER_NS: i64 = 1000000000
+priv const GONE_AFTER_NS: i64 = 1200000000
+priv const FADE_STEP_NS: i64 = 20000000
+
+/// ui blends linear light, where this covers a white picture as much as 0.7 does elsewhere.
+priv const PANEL_ALPHA: f32 = 0.93
+
+/// A message over the video.
+@derive(Eq, Show)
+pub struct Message {
+    pub text: str
+    /// When it appeared, on the clock of `ui.WindowHost.now_ns`.
+    pub since_ns: i64
+}
+
+priv fn two_digits(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `ms` as `01:45`, or as `0:01:45` when `long`.
+pub fn clock(ms: i64, long: bool) -> str {
+    let seconds = ms / 1000
+    let minutes = seconds / 60
+    let rest = two_digits(seconds % 60)
+    if long { "${minutes / 60}:${two_digits(minutes % 60)}:$rest" } else { "${two_digits(minutes)}:$rest" }
+}
+
+/// What jumps that add up to `sum_ms` say on their way to `to_ms`. `dur_ms` is 0 if nobody knows it.
+pub fn jump_text(sum_ms: i64, to_ms: i64, dur_ms: i64) -> str {
+    let long = std.num.max(to_ms, dur_ms) >= HOUR_MS
+    let sign = if sum_ms < 0 { "-" } else { "+" }
+    let text = "$sign${sum_ms.abs() / 1000} s   ${clock(to_ms, long)}"
+    if dur_ms > 0 { text.push(" / ${clock(dur_ms, long)}") }
+    text
+}
+
+/// 1 for a second, then down to 0.
+pub fn opacity(m: Message, now_ns: i64) -> f32 {
+    let left = GONE_AFTER_NS - (now_ns - m.since_ns)
+    std.f32.clamp(left.to_f32() / (GONE_AFTER_NS - FADE_AFTER_NS).to_f32(), 0.0, 1.0)
+}
+
+/// When `m` has to be drawn again, or None once it is gone.
+pub fn next_change(m: Message, now_ns: i64) -> Option<i64> {
+    let age = now_ns - m.since_ns
+    if age >= GONE_AFTER_NS { return .None }
+    if age < FADE_AFTER_NS { return .Some(m.since_ns + FADE_AFTER_NS) }
+    .Some(m.since_ns + (age / FADE_STEP_NS + 1) * FADE_STEP_NS)
+}
+
+/// Draws `m` at the top left of the stack that is open in `v`.
+pub fn draw<Msg>(mut v: ui.View<Msg>, m: Message, now_ns: i64) {
+    let panel = v.style(ui.Style {
+        pad: ui.Insets.xy(14.0, 8.0),
+        radius: 10.0,
+        bg: .Some(ui.Color.srgb(0, 0, 0, PANEL_ALPHA)),
+        opacity: opacity(m, now_ns),
+    })
+    let text = v.style(ui.Style { color: .Some(ui.Color.srgb(245, 245, 245, 1.0)), font: ui.Font { size_pt: 20.0 } })
+    v.col("message", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(24.0) }) { mut v =>
+        v.col("panel", ui.Box { w: .Hug, h: .Hug, style: panel }) { mut v => v.text("text", m.text, text) }
+    }
+}
