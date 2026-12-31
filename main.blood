@@ -8,7 +8,8 @@ priv enum Msg { TogglePause, Jump { ms: i64 }, Volume { by: i64 }, ToggleMute, T
 
 priv struct Session {
     player: player.State = player.State {}
-    /// The volume asked for last, until the player confirms it.
+    /// The volume asked for last, or None after a refusal. The next press starts from it, because
+    /// `player.volume` may still be older.
     volume_goal: Option<i64> = .None
 }
 
@@ -69,7 +70,6 @@ priv fn refresh(mut s: Session) -> bool needs { player.Player, std.sys.Stdio } {
     while (try player.Player.poll(mut s.player)) is .Err(e) {
         if report(e) { stop = true } else { s.volume_goal = .None }
     }
-    if s.volume_goal == .Some(s.player.volume) { s.volume_goal = .None }
     if hardware && s.player.hwdec == "no" {
         std.sys.Stdio.eprintln("bleedeo: no hardware decoding for this video, so it plays in software")
     }
@@ -300,7 +300,20 @@ test "quick volume presses all count" {
         assert !handle(.Volume { by: 5 }, mut s)
         assert last_call() == .SetVolume { percent: 65 }
         advance(mut s, 0)
-        assert s.player.volume == 65 && s.volume_goal is .None
+        assert s.player.volume == 65 && s.volume_goal == .Some(65)
+    }
+}
+
+test "older volume news does not undo a newer press" {
+    provide { player.FakePlayer, std.sys.Stdio.Capture } {
+        let s = Session { player: player.State { volume: 50 } }
+        assert !handle(.Volume { by: 5 }, mut s)
+        assert !handle(.Volume { by: -5 }, mut s)
+        assert !refresh(mut s)
+        player.FakePlayer.Control.emit_property("volume", "55")
+        assert !refresh(mut s)
+        assert !handle(.Volume { by: -5 }, mut s)
+        assert last_call() == .SetVolume { percent: 45 }
     }
 }
 
